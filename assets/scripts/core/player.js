@@ -23,6 +23,7 @@ class PlayerState {
     this.isJetpack = false;
     this.isMini = false;
     this.wasBoosted = false;
+    this._slopeBounceActive = false;
     this.pendingVelocity = null;
     this.collideTop = 0;
     this.collideBottom = 0;
@@ -30,6 +31,7 @@ class PlayerState {
     this.upKeyDown = false;
     this.upKeyPressed = false;
     this.queuedHold = false;
+    this._orbActivationConsumedForPress = false;
     this.isDead = false;
     this.mirrored = false;
     this.isDashing = false;
@@ -38,6 +40,12 @@ class PlayerState {
     this.ignorePortals = false;
     this._robotHold = false;
     this._robotHoldTimer = 0;
+    this._spiderTeleportNoclipDeathPending = false;
+    this.ballShouldRotate = false;
+    this.ballRotateOpposite = false;
+    this.ballNormalRotate = 0.86;
+    this.ballHitPad = false;
+    this.ballRotation2 = 0.86;
   }
 }
 
@@ -157,8 +165,10 @@ class WaveTrail {
     this._pos = { x: 0, y: 0 };
     this._maxAge = 0.6;
     this._minSegSq = 1.5 * 1.5;
-    this._halfW = 7;
-    this._glowHalfW = 14;
+    this._baseHalfW = 7;
+    this._baseGlowHalfW = 14;
+    this._halfW = this._baseHalfW;
+    this._glowHalfW = this._baseGlowHalfW;
     this._gfx = scene.add.graphics();
     this._gfx.setBlendMode(Phaser.BlendModes.NORMAL);
     this._glowGfx = scene.add.graphics();
@@ -171,6 +181,12 @@ class WaveTrail {
     this._gfx.setDepth(depth);
   }
   setPosition(x, y) { this._pos.x = x; this._pos.y = y; this._posInit = true; }
+  setColor(color, glowColor = color) { this._color = color; this._glowColor = glowColor; }
+  setMiniScale(isMini) {
+    const scale = isMini ? 0.6 : 1;
+    this._halfW = this._baseHalfW * scale;
+    this._glowHalfW = this._baseGlowHalfW * scale;
+  }
   start() { this._active = true; }
   stop()  { this._active = false; }
   reset() { this._pts = []; this._posInit = false; this._gfx.clear(); this._glowGfx.clear(); }
@@ -295,7 +311,7 @@ class WaveTrail {
 
     const solid = window.solidWave === true;
     if (solid) {
-      this._drawRibbon(this._gfx, this._pts, this._halfW, window.mainColor, 1.0);
+      this._drawRibbon(this._gfx, this._pts, this._halfW, this._color, 1.0);
     } else {
       this._drawRibbon(this._glowGfx, this._pts, this._glowHalfW, this._glowColor, 0.22);
       this._drawRibbon(this._gfx, this._pts, this._halfW, this._color, 0.95);
@@ -386,6 +402,18 @@ class PlayerObject {
     this.p = _0x3f50cc;
     this._gameLayer = _0x2811e1;
     this._rotation = 0;
+    this._onSlopeAngle = null;
+    this._activeSlopeObj = null;
+    this._activeSlopeAngle = null;
+    this._prevSlopeObj = null;
+    this._prevSlopeAngle = null;
+    this._slopeEntryX = null;
+    this._slopeRiding = false;
+    this._slopeContactFrames = 0;
+    this._slopeExitVel = null;
+    this._slopeExitGrace = 0;
+    this._slopeRidePush = false;
+    this._skipSlopeExit = false;
     this.rotateActionActive = false;
     this.rotateActionTime = 0;
     this.rotateActionDuration = 0;
@@ -411,6 +439,14 @@ class PlayerObject {
     this._lastScreenX = centerX;
     this._lastScreenY = b(this.p.y);
     this._hitboxTrail = [];
+    this._lastCollisionWorldX = null;
+    this._lastCollisionWorldY = null;
+    this._ignoreTeleportUntilClear = false;
+    this._invertPlayerColors = false;
+    this._deathBurstEmitter = null;
+    this._deathFlashGraphics = null;
+    this._deathFlashTween = null;
+    this._deathAnimationPaused = false;
     this._createSprites();
     this._hitboxGraphics = scene.add.graphics().setScrollFactor(0).setDepth(20);
     this._initParticles(scene);
@@ -422,7 +458,122 @@ class PlayerObject {
       deaths: 0
     };
   }
-  _getSpiderIconBase() {
+  _primaryColor() {
+    return this._invertPlayerColors ? window.secondaryColor : window.mainColor;
+  }
+  _secondaryColor() {
+    return this._invertPlayerColors ? window.mainColor : window.secondaryColor;
+  }
+  _tintForLayerKind(kind) {
+    if (kind === "base") return this._primaryColor();
+    if (kind === "overlay" || kind === "glow") return this._secondaryColor();
+    return null;
+  }
+  setInvertedColors(inverted) {
+    this._invertPlayerColors = !!inverted;
+    this._applyPlayerTints();
+  }
+  _applyPlayerTints() {
+    const applyLayer = (layer) => {
+      if (!layer?.sprite) return;
+      const tint = this._tintForLayerKind(layer.kind || "base");
+      if (tint !== null && tint !== undefined) layer.sprite.setTint(tint);
+      else if (layer.sprite.clearTint) layer.sprite.clearTint();
+    };
+    for (const layer of (this._allLayers || [])) applyLayer(layer);
+    if (this._playerSpriteLayer?.sprite) this._playerSpriteLayer.sprite.setTint(this._primaryColor());
+    if (this._playerGlowLayer?.sprite) this._playerGlowLayer.sprite.setTint(this._secondaryColor());
+    if (this._playerOverlayLayer?.sprite) this._playerOverlayLayer.sprite.setTint(this._secondaryColor());
+    if (this._shipSpriteLayer?.sprite) this._shipSpriteLayer.sprite.setTint(this._primaryColor());
+    if (this._shipGlowLayer?.sprite) this._shipGlowLayer.sprite.setTint(this._secondaryColor());
+    if (this._shipOverlayLayer?.sprite) this._shipOverlayLayer.sprite.setTint(this._secondaryColor());
+    if (this._ballSpriteLayer?.sprite) this._ballSpriteLayer.sprite.setTint(this._primaryColor());
+    if (this._ballGlowLayer?.sprite) this._ballGlowLayer.sprite.setTint(this._secondaryColor());
+    if (this._ballOverlayLayer?.sprite) this._ballOverlayLayer.sprite.setTint(this._secondaryColor());
+    if (this._waveSpriteLayer?.sprite) this._waveSpriteLayer.sprite.setTint(this._primaryColor());
+    if (this._waveGlowLayer?.sprite) this._waveGlowLayer.sprite.setTint(this._secondaryColor());
+    if (this._waveOverlayLayer?.sprite) this._waveOverlayLayer.sprite.setTint(this._secondaryColor());
+    if (this._birdSpriteLayer?.sprite) this._birdSpriteLayer.sprite.setTint(this._primaryColor());
+    if (this._birdGlowLayer?.sprite) this._birdGlowLayer.sprite.setTint(this._secondaryColor());
+    if (this._birdOverlayLayer?.sprite) this._birdOverlayLayer.sprite.setTint(this._secondaryColor());
+    if (this._particleEmitter) this._particleEmitter.tint = this._primaryColor();
+    if (this._landEmitter1) this._landEmitter1.tint = this._primaryColor();
+    if (this._landEmitter2) this._landEmitter2.tint = this._primaryColor();
+    if (this._streak?.setColor) this._streak.setColor(this._secondaryColor());
+    if (this._waveTrail?.setColor) this._waveTrail.setColor(this._primaryColor(), this._primaryColor());
+  }
+	  _makeportalguide(gameObj) {
+	    if (!gameObj) return;
+	    if (typeof this._activatePortalGuideGlow === "function") {
+	        this._activatePortalGuideGlow(gameObj);
+	    }
+	  }
+  _getActivationKey() {
+    return this._activationKey || (this.p === this._scene?._state2 ? "dual" : "main");
+  }
+  _usesIndependentActivation(gameObj) {
+    const type = String(gameObj?.type || "");
+    return type.startsWith("portal_") || type === speedType || type === "speed" || type === jumpRingType;
+  }
+  _isObjectActivated(gameObj) {
+    if (!gameObj) return false;
+    if (!this._usesIndependentActivation(gameObj)) return !!gameObj.activated;
+    return !!gameObj._activatedByPlayer?.[this._getActivationKey()];
+  }
+  _setObjectActivated(gameObj, activated = true) {
+    if (!gameObj) return;
+    if (!this._usesIndependentActivation(gameObj)) {
+      gameObj.activated = !!activated;
+      return;
+    }
+    if (!gameObj._activatedByPlayer) gameObj._activatedByPlayer = {};
+    gameObj._activatedByPlayer[this._getActivationKey()] = !!activated;
+    gameObj.activated = Object.values(gameObj._activatedByPlayer).some(Boolean);
+  }
+  _syncOtherDualGravityForBlueBoost() {
+    const scene = this._scene;
+    if (!scene?._isDual) return;
+    if (this.p === scene._state && typeof scene._syncDualGlobalsFromPrimary === "function") {
+      scene._syncDualGlobalsFromPrimary({ forceGravitySync: true });
+    } else if (this.p === scene._state2 && typeof scene._syncDualGlobalsFromSecondary === "function") {
+      scene._syncDualGlobalsFromSecondary({ forceGravitySync: true });
+    }
+  }
+  _markActivatedOrbSprites(gameObj) {
+    if (!gameObj) return;
+    const objectId = Number.isInteger(gameObj._eeObjectId) ? gameObj._eeObjectId : -1;
+    const targetY = typeof b === "function" ? b(gameObj.y) : gameObj.y;
+    const now = Date.now();
+    try {
+      for (let _orbSpr of (this._gameLayer._orbSprites || [])) {
+        if (!_orbSpr) continue;
+        const sameObject = objectId >= 0 && _orbSpr._eeObjectId === objectId;
+        const samePosition = _orbSpr._eeWorldX !== undefined &&
+          Math.abs(_orbSpr._eeWorldX - gameObj.x) < 10 &&
+          (_orbSpr._eeBaseY === undefined || Math.abs(_orbSpr._eeBaseY - targetY) < 10);
+        if (sameObject || (objectId < 0 && samePosition)) {
+          _orbSpr._hitTime = now;
+        }
+      }
+    } catch(e) {}
+  }
+  _consumeOrbActivationInput() {
+    this.p._orbActivationConsumedForPress = true;
+    this.p.upKeyPressed = false;
+    this.p.queuedHold = false;
+  }
+  _getDashHoldTicks(gameObj) {
+    if (!gameObj) return 0;
+    if (!gameObj._dashHoldTicksByPlayer) gameObj._dashHoldTicksByPlayer = {};
+    return gameObj._dashHoldTicksByPlayer[this._getActivationKey()] || 0;
+  }
+  _setDashHoldTicks(gameObj, ticks) {
+    if (!gameObj) return;
+    if (!gameObj._dashHoldTicksByPlayer) gameObj._dashHoldTicksByPlayer = {};
+    gameObj._dashHoldTicksByPlayer[this._getActivationKey()] = ticks;
+    gameObj._dashHoldTicks = Math.max(0, ...Object.values(gameObj._dashHoldTicksByPlayer).map(Number).filter(Number.isFinite));
+  }
+	  _getSpiderIconBase() {
     const rawBase = String(window.currentSpider || "spider_01");
     const match = rawBase.match(/^spider_\d+/);
     return match ? match[0] : "spider_01";
@@ -474,9 +625,9 @@ class PlayerObject {
       if (layer) layers.push(layer);
       return layer;
     };
-    const glow = makeLayer("glow", window.secondaryColor, -0.04);
-    const base = makeLayer("base", window.mainColor, 0);
-    const overlay = makeLayer("overlay", window.secondaryColor, 0.04);
+    const glow = makeLayer("glow", this._secondaryColor(), -0.04);
+    const base = makeLayer("base", this._primaryColor(), 0);
+    const overlay = makeLayer("overlay", this._secondaryColor(), 0.04);
     const extra = makeLayer("extra", null, 0.08);
     return { tag, textureName, layers, glow, base, overlay, extra };
   }
@@ -608,11 +759,7 @@ class PlayerObject {
         layer.sprite.scaleY = baseScaleY;
         layer.sprite.setDepth(8 + zValue * 0.1 + depthOffset);
 
-        const normalTint = kind === "base"
-          ? window.mainColor
-          : (kind === "overlay" || kind === "glow")
-            ? window.secondaryColor
-            : null;
+        const normalTint = this._tintForLayerKind(kind);
         if (flashAmount > 0) {
           layer.sprite.setTint(_mixTintTowardWhite(normalTint ?? 0xffffff, flashAmount));
         } else if (normalTint !== null && normalTint !== undefined) {
@@ -643,7 +790,7 @@ class PlayerObject {
     if (this._scene?._editorPlaytestActive || !this.p.isSpider) return;
     const duration = 0.5;
     const circleDuration = 0.4;
-    const teleportTint = _mixColors(0xffffff, window.mainColor, 0.42);
+    const teleportTint = _mixColors(0xffffff, this._primaryColor(), 0.42);
     const worldX = Number.isFinite(Number(this._scene?._playerWorldX)) ? Number(this._scene._playerWorldX) : 0;
     const oldWorldY = b(oldGameY);
     const newWorldY = b(newGameY);
@@ -730,7 +877,7 @@ class PlayerObject {
     this._spiderDashEffectTimer = Math.max(0, this._spiderDashEffectTimer - Math.max(0, dt || 0));
     const progress = Math.max(0, Math.min(1, (duration - this._spiderDashEffectTimer) / duration));
     const frameIndex = Math.min(8, Math.max(1, Math.floor(progress * 8) + 1));
-    const frameName = `spiderDash_${String(frameIndex).padStart(3, "0")}.png`;
+      const frameName = `spiderDash_${String(frameIndex).padStart(3, "0")}.png`;
     if (_textureHasFrameSafe(this._scene, "GJ_GameSheet04", frameName)) {
       this._spiderDashEffectSprite.setTexture("GJ_GameSheet04", frameName);
     }
@@ -813,9 +960,9 @@ class PlayerObject {
       if (layer) layers.push(layer);
       return layer;
     };
-    const glow = makeLayer("glow", window.secondaryColor, -0.04);
-    const base = makeLayer("base", window.mainColor, 0);
-    const overlay = makeLayer("overlay", window.secondaryColor, 0.04);
+    const glow = makeLayer("glow", this._secondaryColor(), -0.04);
+    const base = makeLayer("base", this._primaryColor(), 0);
+    const overlay = makeLayer("overlay", this._secondaryColor(), 0.04);
     const extra = makeLayer("extra", null, 0.08);
     return { tag, textureName, layers, glow, base, overlay, extra };
   }
@@ -969,11 +1116,7 @@ class PlayerObject {
         layer.sprite.scaleY = baseScaleY;
         layer.sprite.setDepth(8 + zValue * 0.1 + depthOffset);
 
-        const normalTint = kind === "base"
-          ? window.mainColor
-          : (kind === "overlay" || kind === "glow")
-            ? window.secondaryColor
-            : null;
+        const normalTint = this._tintForLayerKind(kind);
         if (normalTint !== null && normalTint !== undefined) {
           layer.sprite.setTint(normalTint);
         } else if (typeof layer.sprite.clearTint === "function") {
@@ -1044,7 +1187,7 @@ class PlayerObject {
     const visibleFade = Math.min(fade, fadeIn);
     this._robotJumpFlamePulse = (this._robotJumpFlamePulse || 0) + Math.max(0, dt || 0) * (Math.PI * 4);
     const pulse = (Math.sin(this._robotJumpFlamePulse) + 1) * 0.5;
-    const stretchY = 0.8 + 0.4 * pulse;
+    const stretchY = 0.7 + 0.4 * pulse;
     const overallScale = 0.82 * miniScale * visibleFade;
     this._robotJumpFlameSprite.setPosition(
       this._robotJumpFlameAnchorX,
@@ -1077,6 +1220,22 @@ class PlayerObject {
     }
   }
 
+  _defaultMiniIcon() {
+    const usedefaultMiniIcon = window.enableMiniIcon === true && this.p.isMini;
+    const updateFrame = (layer, frameName) => {
+      if (!layer?.sprite || layer.sprite._defaultMiniIconFrame === frameName) return;
+      const atlasData = getAtlasFrame(this._scene, frameName);
+      if (!atlasData) return;
+      layer.sprite.setTexture(atlasData.atlas, atlasData.frame);
+      layer.sprite._defaultMiniIconFrame = frameName;
+    };
+
+    updateFrame(this._playerSpriteLayer, usedefaultMiniIcon ? "player_00_001.png" : `${window.currentPlayer}_001.png`);
+    updateFrame(this._playerOverlayLayer, usedefaultMiniIcon ? "player_00_2_001.png" : `${window.currentPlayer}_2_001.png`);
+    updateFrame(this._ballSpriteLayer, usedefaultMiniIcon ? "player_ball_00_001.png" : `${window.currentBall}_001.png`);
+    updateFrame(this._ballOverlayLayer, usedefaultMiniIcon ? "player_ball_00_2_001.png" : `${window.currentBall}_2_001.png`);
+  }
+
   _createSprites() {
     const spriteY = this._scene;
     const spriteX = b(this.p.y);
@@ -1086,31 +1245,31 @@ class PlayerObject {
     this._playerOverlayLayer = ds(spriteY, particleY, spriteX, `${window.currentPlayer}_2_001.png`, 8, true);
     this._playerExtraLayer = ds(spriteY, particleY, spriteX, `${window.currentPlayer}_extra_001.png`, 12, true);
     if (this._playerGlowLayer) {
-      this._playerGlowLayer.sprite.setTint(window.secondaryColor);
+      this._playerGlowLayer.sprite.setTint(this._secondaryColor());
       this._playerGlowLayer.sprite._glowEnabled = false;
     }
     if (this._playerSpriteLayer) {
-      this._playerSpriteLayer.sprite.setTint(window.mainColor);
+      this._playerSpriteLayer.sprite.setTint(this._primaryColor());
     } else {
-      let _0x3aecd9 = spriteY.add.rectangle(particleY, spriteX, g, g, window.mainColor);
+      let _0x3aecd9 = spriteY.add.rectangle(particleY, spriteX, g, g, this._primaryColor());
       _0x3aecd9.setDepth(10);
       this._playerSpriteLayer = {
         sprite: _0x3aecd9
       };
     }
     if (this._playerOverlayLayer) {
-      this._playerOverlayLayer.sprite.setTint(window.secondaryColor);
+      this._playerOverlayLayer.sprite.setTint(this._secondaryColor());
     }
     this._shipGlowLayer = ds(spriteY, particleY, spriteX, `${window.currentShip}_glow_001.png`, 9, false);
     this._shipSpriteLayer = ds(spriteY, particleY, spriteX, `${window.currentShip}_001.png`, 10, false);
     this._shipOverlayLayer = ds(spriteY, particleY, spriteX, `${window.currentShip}_2_001.png`, 8, false);
     this._shipExtraLayer = ds(spriteY, particleY, spriteX, `${window.currentShip}_extra_001.png`, 12, false);
     if (this._shipGlowLayer) {
-      this._shipGlowLayer.sprite.setTint(window.secondaryColor);
+      this._shipGlowLayer.sprite.setTint(this._secondaryColor());
       this._shipGlowLayer.sprite._glowEnabled = false;
     }
     if (this._shipSpriteLayer) {
-      this._shipSpriteLayer.sprite.setTint(window.mainColor);
+      this._shipSpriteLayer.sprite.setTint(this._primaryColor());
     } else {
       let _0x100643 = spriteY.add.polygon(particleY, spriteX, [{
         x: -72,
@@ -1124,41 +1283,41 @@ class PlayerObject {
       }, {
         x: -40,
         y: 0
-      }], window.mainColor);
+      }], this._primaryColor());
       _0x100643.setDepth(10).setVisible(false);
       this._shipSpriteLayer = {
         sprite: _0x100643
       };
     }
     if (this._shipOverlayLayer) {
-      this._shipOverlayLayer.sprite.setTint(window.secondaryColor);
+      this._shipOverlayLayer.sprite.setTint(this._secondaryColor());
     }
     this._ballGlowLayer = ds(spriteY, particleY, spriteX, `${window.currentBall}_glow_001.png`, 9, false);
     this._ballSpriteLayer = ds(spriteY, particleY, spriteX, `${window.currentBall}_001.png`, 10, false);
     this._ballOverlayLayer = ds(spriteY, particleY, spriteX, `${window.currentBall}_2_001.png`, 8, false);
     if (this._ballGlowLayer) {
-      this._ballGlowLayer.sprite.setTint(window.secondaryColor);
+      this._ballGlowLayer.sprite.setTint(this._secondaryColor());
       this._ballGlowLayer.sprite._glowEnabled = false;
     }
     if (this._ballSpriteLayer) {
-      this._ballSpriteLayer.sprite.setTint(window.mainColor);
+      this._ballSpriteLayer.sprite.setTint(this._primaryColor());
     }
     if (this._ballOverlayLayer) {
-      this._ballOverlayLayer.sprite.setTint(window.secondaryColor);
+      this._ballOverlayLayer.sprite.setTint(this._secondaryColor());
     }
     this._waveGlowLayer = ds(spriteY, particleY, spriteX, `${window.currentWave}_glow_001.png`, 9, false);
     this._waveOverlayLayer = ds(spriteY, particleY, spriteX, `${window.currentWave}_2_001.png`, 8, false);
     this._waveExtraLayer = null;
     this._waveSpriteLayer = ds(spriteY, particleY, spriteX, `${window.currentWave}_001.png`, 10, false);
     if (this._waveGlowLayer) {
-      this._waveGlowLayer.sprite.setTint(window.secondaryColor);
+      this._waveGlowLayer.sprite.setTint(this._secondaryColor());
       this._waveGlowLayer.sprite._glowEnabled = false;
     }
     if (this._waveSpriteLayer) {
-      this._waveSpriteLayer.sprite.setTint(window.mainColor);
+      this._waveSpriteLayer.sprite.setTint(this._primaryColor());
     }
     if (this._waveOverlayLayer) {
-      this._waveOverlayLayer.sprite.setTint(window.secondaryColor);
+      this._waveOverlayLayer.sprite.setTint(this._secondaryColor());
     }
     this.playerSprite = this._playerSpriteLayer.sprite;
     this.shipSprite = this._shipSpriteLayer.sprite;
@@ -1181,18 +1340,19 @@ class PlayerObject {
     this._birdOverlayLayer = ds(spriteY, particleY, spriteX, `${window.currentBird}_3_001.png`, 8, false);
     this._birdExtraLayer = ds(spriteY, particleY, spriteX, `${window.currentBird}_extra_001.png`, 12, false);
     if (this._birdSpriteLayer) {
-      this._birdSpriteLayer.sprite.setTint(window.mainColor);
+      this._birdSpriteLayer.sprite.setTint(this._primaryColor());
     }
     if (this._birdGlowLayer) {
-      this._birdGlowLayer.sprite.setTint(window.secondaryColor);
+      this._birdGlowLayer.sprite.setTint(this._secondaryColor());
       this._birdGlowLayer.sprite._glowEnabled = false;
     }
     if (this._birdOverlayLayer) {
-      this._birdOverlayLayer.sprite.setTint(window.secondaryColor);
+      this._birdOverlayLayer.sprite.setTint(this._secondaryColor());
     }
     this._birdLayers = [this._birdSpriteLayer, this._birdGlowLayer, this._birdOverlayLayer, this._birdExtraLayer].filter(x => !!x);
 
     this._allLayers = [...this._playerLayers, ...this._ballLayers, ...this._waveLayers, ...this._shipLayers, ...this._spiderLayers, ...this._robotLayers, ...this._birdLayers];
+    this._applyPlayerTints();
     
     this._dashAnimationSprite = spriteY.add.image(particleY, spriteX, "GJ_GameSheetGlow", "playerDash2_001.png");
     this._dashAnimationSprite.setDepth(7);
@@ -1265,7 +1425,7 @@ class PlayerObject {
         start: 1,
         end: 0
       },
-      tint: window.mainColor
+      tint: this._primaryColor()
     });
     this._particleEmitter.stop();
     this._particleEmitter.setDepth(9);
@@ -1369,6 +1529,7 @@ class PlayerObject {
     });
     this._shipDragEmitter.stop();
     this._shipDragEmitter.setDepth(22);
+    this._gameLayer.container.add(this._shipDragEmitter);
     this._shipDragActive = false;
     this._particleActive = false;
     this._flyParticle2Active = false;
@@ -1397,7 +1558,7 @@ class PlayerObject {
         start: 1,
         end: 0
       },
-      tint: window.mainColor,
+      tint: this._primaryColor(),
       emitting: false
     };
     this._landEmitter1 = scene.add.particles(0, 0, "GJ_WebSheet", {
@@ -1411,9 +1572,9 @@ class PlayerObject {
     this._gameLayer.topContainer.add(this._landEmitter1);
     this._gameLayer.topContainer.add(this._landEmitter2);
     this._landIdx = false;
-    this._streak = new StreakManager(this._scene, "streak_01", 0.231, 10, 8, 100, window.secondaryColor, 0.7);
+    this._streak = new StreakManager(this._scene, "streak_01", 0.231, 10, 8, 100, this._secondaryColor(), 0.7);
     this._streak.addToContainer(this._gameLayer.container, 8);
-    this._waveTrail = new WaveTrail(this._scene, window.secondaryColor, window.secondaryColor);
+    this._waveTrail = new WaveTrail(this._scene, this._primaryColor(), this._primaryColor());
     this._waveTrail.addToContainer(this._gameLayer.container, 9);
   }
   _updateParticles(_0xc43238, _0x52b718, _0x5af874) {
@@ -1425,6 +1586,22 @@ class PlayerObject {
       this._flyParticle2Emitter.stop();
       this._flyParticle2Active = false;
       this._shipDragEmitter.stop();
+      this._shipDragActive = false;
+      this._streak.stop();
+      this._streak.reset();
+      this._waveTrail.stop();
+      this._waveTrail.reset();
+      return;
+    }
+
+    if (window.enableLDM) {
+      if (this._particleEmitter) this._particleEmitter.stop();
+      this._particleActive = false;
+      if (this._flyParticleEmitter) this._flyParticleEmitter.stop();
+      this._flyParticleActive = false;
+      if (this._flyParticle2Emitter) this._flyParticle2Emitter.stop();
+      this._flyParticle2Active = false;
+      if (this._shipDragEmitter) this._shipDragEmitter.stop();
       this._shipDragActive = false;
       this._streak.stop();
       this._streak.reset();
@@ -1464,6 +1641,7 @@ class PlayerObject {
       this._waveTrail.setPosition(_0x119eb7, _0x519d38);
     }
     this._streak.update(_0x5af874);
+    this._waveTrail.setMiniScale(this.p.isMini);
     this._waveTrail.update(_0x5af874);
     const _0x3d69d2 = this.p.isFlying || this.p.isUfo;
     if (_0x3d69d2 && !this._flyParticleActive) {
@@ -1492,7 +1670,7 @@ class PlayerObject {
       max: 295
     });
     this._shipDragEmitter.gravityX = this.p.mirrored ? 700 : -700;
-    this._shipDragEmitter.setScale(this.p.gravityFlipped ? { x: -1, y: 1 } : { x: 1, y: 1 });
+    this._shipDragEmitter.setScale(1, 1);
     const _0x2ac9d0 = this.p.isFlying && this.p.onGround && (this.p.gravityFlipped ? this.p.onCeiling : !this.p.onCeiling);
     if (_0x2ac9d0 && !this._shipDragActive) {
       this._shipDragEmitter.start();
@@ -1625,6 +1803,7 @@ class PlayerObject {
     if (this._endAnimating) {
       return;
     }
+    this._defaultMiniIcon();
     const _0x7f0705 = mirrorOffset !== undefined ? mirrorOffset : centerX;
     const _0x1a433c = b(this.p.y) + cameraY;
     const playerRotation = this._rotation;
@@ -1684,15 +1863,35 @@ if (this.p.isFlying || this.p.isUfo) {
         }
       }
       if (_ufoMode) {
-        const _ufoTilt = Math.max(-0.05, Math.min(0.05, -(this.p.y - this.p.lastY) * 0.008));
+        const _ufotilt = Math.max(-0.1, Math.min(3, (this.p.y - this.p.lastY) * 0.015));
+        const targetuforotation = this.p.mirrored ? -_ufotilt : _ufotilt;
+        if (!Number.isFinite(this._uforotation)) this._uforotation = targetuforotation;
+        const rotationmix = Math.min(1, Math.max(0, (_0x3afedf || 0) * 8.5));
+        this._uforotation += (targetuforotation - this._uforotation) * rotationmix;
+        this._uforotation = Math.max(-0.11, Math.min(3, this._uforotation));
+        const uforotation = this._uforotation;
+        const currentRotation = this.p.mirrored ? -playerRotation : playerRotation;
+        const birdX = _0x7f0705 + _0x1b1d28;
+        const birdY = _0x1a433c + _0x185f91 + (this.p.gravityFlipped ? -15 : 5);
+        const cubeX = _0x7f0705 + _0x562424;
+        const cubeY = (_0x1a433c + _0x3011c9) + (this.p.isMini ? (8 * _miniS) : 0) + (this.p.gravityFlipped ? (-20 * _miniS) : 0);
+        const offsetX = cubeX - birdX;
+        const offsetY = cubeY - birdY;
+        const rotationDelta = uforotation - currentRotation;
+        const cosDelta = Math.cos(rotationDelta);
+        const sinDelta = Math.sin(rotationDelta);
+        const attachedCubeX = birdX + offsetX * cosDelta - offsetY * sinDelta;
+        const attachedCubeY = birdY + offsetX * sinDelta + offsetY * cosDelta;
         for (const layer of this._birdLayers) {
           if (layer) {
-            layer.sprite.rotation = this.p.mirrored ? -_ufoTilt : _ufoTilt;
+            layer.sprite.rotation = uforotation;
           }
         }
 		  for (const playerLayerItem of this._playerLayers) {
           if (playerLayerItem) {
-            playerLayerItem.sprite.rotation = this.p.mirrored ? -_ufoTilt : _ufoTilt;
+            playerLayerItem.sprite.x = attachedCubeX;
+            playerLayerItem.sprite.y = attachedCubeY;
+            playerLayerItem.sprite.rotation = uforotation;
           }
         }
       }
@@ -1713,7 +1912,7 @@ if (this.p.isFlying || this.p.isUfo) {
             if (this.p.isWave && this._waveLayers.includes(playerLayer)) {
               _miniS *= 0.94; //fix wave size
             }
-            playerLayer.sprite.scaleY = (this.p.gravityFlipped ? -_miniS : _miniS);
+            playerLayer.sprite.scaleY = isBallLayer ? _miniS : (this.p.gravityFlipped ? -_miniS : _miniS);
             playerLayer.sprite.scaleX = (this.p.mirrored ? -_miniS : _miniS);
         }
       }
@@ -1733,7 +1932,7 @@ if (this.p.isFlying || this.p.isUfo) {
             if (this.p.isWave && this._waveLayers.includes(playerLayer)) {
               _miniS *= 0.94; //fix wave size
             }
-            playerLayer.sprite.scaleY = (this.p.gravityFlipped ? -_miniS : _miniS);
+            playerLayer.sprite.scaleY = isBallLayer ? _miniS : (this.p.gravityFlipped ? -_miniS : _miniS);
             playerLayer.sprite.scaleX = (this.p.mirrored ? -_miniS : _miniS);
         }
       }
@@ -1787,6 +1986,10 @@ if (this.p.isFlying || this.p.isUfo) {
       }
     }
   }
+  _setGamemodeFlyBounds(...args) {
+    if (this._scene?._isDual) return;
+    this._gameLayer.setFlyMode(...args);
+  }
   enterShipMode(_0xeb37c6 = null, fromCheckpoint = false) {
     if (this.p.isFlying) {
       return;
@@ -1820,7 +2023,7 @@ if (this.p.isFlying || this.p.isUfo) {
     if (_0xeb37c6) {
       spawnY = _0xeb37c6.portalY !== undefined ? _0xeb37c6.portalY : _0xeb37c6.y;
     }
-    this._gameLayer.setFlyMode(true, spawnY, f, false);
+    this._setGamemodeFlyBounds(true, spawnY, f, false);
   }
   exitShipMode() {
     if (this.p.isFlying) {
@@ -1851,7 +2054,7 @@ if (this.p.isFlying || this.p.isUfo) {
           layer.sprite.setScale(1);
         }
       }
-      this._gameLayer.setFlyMode(false, 0);
+      this._setGamemodeFlyBounds(false, 0);
     }
   }
   enterBallMode(_0x36bb3d = null) {
@@ -1862,6 +2065,11 @@ if (this.p.isFlying || this.p.isUfo) {
     this.exitRobotMode();
     this.exitWaveMode();
     this.p.isBall = true;
+    this.p.ballShouldRotate = false;
+    this.p.ballRotateOpposite = false;
+    this.p.ballNormalRotate = 0.86;
+    this.p.ballHitPad = false;
+    this.p.ballRotation2 = 0.86;
     this.p.onGround = false;
     this.p.canJump = false;
     this.p.isJumping = false;
@@ -1874,13 +2082,18 @@ if (this.p.isFlying || this.p.isUfo) {
     if (_0x36bb3d) {
       _0x18df19 = _0x36bb3d.portalY !== undefined ? _0x36bb3d.portalY : _0x36bb3d.y;
     }
-    this._gameLayer.setFlyMode(true, _0x18df19, f - a * 2, false);
+    this._setGamemodeFlyBounds(true, _0x18df19, f - a * 2, false);
   }
   exitBallMode() {
     if (!this.p.isBall) {
       return;
     }
     this.p.isBall = false;
+    this.p.ballShouldRotate = false;
+    this.p.ballRotateOpposite = false;
+    this.p.ballNormalRotate = 0.86;
+    this.p.ballHitPad = false;
+    this.p.ballRotation2 = 0.86;
     this.p.onGround = false;
     this.p.canJump = false;
     this.p.isJumping = false;
@@ -1889,7 +2102,7 @@ if (this.p.isFlying || this.p.isUfo) {
     this.setBallVisible(false);
     this.setWaveVisible(false);
     this.setCubeVisible(true);
-    this._gameLayer.setFlyMode(false, 0);
+    this._setGamemodeFlyBounds(false, 0);
   }
   enterWaveMode(_0x5a10cc = null) {
     if (this.p.isWave) {
@@ -1918,7 +2131,7 @@ if (this.p.isFlying || this.p.isUfo) {
     if (_0x5a10cc) {
       _0x38b484 = _0x5a10cc.portalY !== undefined ? _0x5a10cc.portalY : _0x5a10cc.y;
     }
-    this._gameLayer.setFlyMode(true, _0x38b484, f, false);
+    this._setGamemodeFlyBounds(true, _0x38b484, f, false);
   }
   exitWaveMode() {
     if (!this.p.isWave) {
@@ -1941,17 +2154,19 @@ if (this.p.isFlying || this.p.isUfo) {
     this.setBallVisible(this.p.isBall);
     this.setShipVisible(this.p.isFlying);
     this.setSpiderVisible(false);
-    this._gameLayer.setFlyMode(false, 0);
+    this._setGamemodeFlyBounds(false, 0);
   }
   enterSpiderMode(portal = null) {
     if (this.p.isSpider) return;
+    const enteredFromPortal = !!portal;
+    const portalYVelocity = enteredFromPortal ? this.p.yVelocity : null;
     this.exitShipMode();
     this.exitRobotMode();
     this.exitBallMode();
     this.exitWaveMode();
-    const enteredFromPortal = !!portal;
+    const savedPortalYVelocity = Number.isFinite(portalYVelocity) ? portalYVelocity : null;
     this.p.isSpider = true;
-    this.p.yVelocity = 0;
+    if (!enteredFromPortal) this.p.yVelocity = 0;
     this.p.onGround = !enteredFromPortal;
     this.p.onCeiling = !enteredFromPortal && !!this.p.gravityFlipped;
     this.p.canJump = !enteredFromPortal;
@@ -1973,7 +2188,8 @@ if (this.p.isFlying || this.p.isUfo) {
     const spiderBlockSize = typeof a !== "undefined" ? a : 30;
     const spiderBaseHeight = typeof f !== "undefined" ? f : 480;
     const spiderFlyHeight = Math.max(spiderBlockSize, spiderBaseHeight - spiderBlockSize);
-    this._gameLayer.setFlyMode(true, _y, spiderFlyHeight, false, spiderFlyHeight);
+    this._setGamemodeFlyBounds(true, _y, spiderFlyHeight, false, spiderFlyHeight);
+    if (savedPortalYVelocity !== null) this.p.yVelocity = savedPortalYVelocity;
     this._primeSpiderAnimationFrame(1 / 30);
   }
   exitSpiderMode() {
@@ -1997,16 +2213,18 @@ if (this.p.isFlying || this.p.isUfo) {
     this._robotJumpFlamePulse = 0;
     this._robotJumpFlameFadeInTimer = 0;
     this.setCubeVisible(true);
-    this._gameLayer.setFlyMode(false, 0);
+    this._setGamemodeFlyBounds(false, 0);
   }
   enterRobotMode(portal = null) {
     if (this.p.isRobot) return;
+    const enteredFromPortal = !!portal;
+    const portalYVelocity = enteredFromPortal ? this.p.yVelocity : null;
     this.exitShipMode();
     this.exitBallMode();
     this.exitWaveMode();
     this.exitSpiderMode();
     this.exitUfoMode();
-    const enteredFromPortal = !!portal;
+    const savedPortalYVelocity = Number.isFinite(portalYVelocity) ? portalYVelocity : null;
     this.p.isRobot = true;
     this.p._robotHold = false;
     this.p._robotHoldTimer = 0;
@@ -2025,7 +2243,8 @@ if (this.p.isFlying || this.p.isUfo) {
     this.setSpiderVisible(false);
     this.setBirdVisible(false);
     this.setRobotVisible(true);
-    this._gameLayer.setFlyMode(false, 0);
+    this._setGamemodeFlyBounds(false, 0);
+    if (savedPortalYVelocity !== null) this.p.yVelocity = savedPortalYVelocity;
     this._primeRobotAnimationFrame(1 / 30);
   }
   exitRobotMode() {
@@ -2042,7 +2261,7 @@ if (this.p.isFlying || this.p.isUfo) {
     this._rotation = 0;
     this.setRobotVisible(false);
     this.setCubeVisible(!this.p.isBall && !this.p.isFlying && !this.p.isWave && !this.p.isUfo && !this.p.isSpider);
-    this._gameLayer.setFlyMode(false, 0);
+    this._setGamemodeFlyBounds(false, 0);
   }
   enterUfoMode(_portal = null, fromCheckpoint = false) {
     if (this.p.isUfo) return;
@@ -2079,7 +2298,7 @@ if (this.p.isFlying || this.p.isUfo) {
     if (_portal) {
       _spawnY = _portal.portalY !== undefined ? _portal.portalY : _portal.y;
     }
-    this._gameLayer.setFlyMode(true, _spawnY, f, false);
+    this._setGamemodeFlyBounds(true, _spawnY, f, false);
   }
   exitUfoMode() {
     if (!this.p.isUfo) return;
@@ -2089,6 +2308,8 @@ if (this.p.isFlying || this.p.isUfo) {
     this.p.onGround = false;
     this.p.canJump = false;
     this.p.isJumping = false;
+	this._streak.stop();
+    this._streak.reset();
     this.stopRotation();
     this._rotation = 0;
     this._flyParticleEmitter.stop();
@@ -2103,10 +2324,10 @@ if (this.p.isFlying || this.p.isUfo) {
         _0xe1b715.sprite.setScale(1);
       }
     }
-    this._gameLayer.setFlyMode(false, 0);
+    this._setGamemodeFlyBounds(false, 0);
   }
-  hitGround() {
-    const _0x4a38a5 = !this.p.onGround;
+  hitGround(skipBurst = false) {
+    const _0x4a38a5 = !skipBurst && !this.p.onGround;
     if (!this.p.isFlying && !this.p.isWave && !this.p.isUfo) {
       this.p.lastGroundY = this.p.y;
     }
@@ -2119,6 +2340,11 @@ if (this.p.isFlying || this.p.isUfo) {
       if (_0x4a38a5) {
         this._rotation = Math.round(this._rotation / Math.PI) * Math.PI;
       }
+      this.p.ballShouldRotate = true;
+      this.p.ballRotateOpposite = false;
+      this.p.ballHitPad = false;
+      const gravityDir = this.p.gravityFlipped ? -1 : 1;
+      this.p.ballNormalRotate = this.p.mirrored ? -gravityDir : gravityDir;
     } else if (this.p.isSpider) {
       if (_0x4a38a5) {
         this._rotation = Math.round(this._rotation / Math.PI) * Math.PI;
@@ -2128,15 +2354,125 @@ if (this.p.isFlying || this.p.isUfo) {
     }
     this.stopRotation();
     if (_0x4a38a5 && !this.p.isFlying && !this.p.isWave && !this.p.isSpider && !this._scene?._editorPlaytestActive) {
-      this._landIdx = !this._landIdx;
-      const _0x31584b = this._landIdx ? this._landEmitter1 : this._landEmitter2;
-      const _0x2248d5 = this._scene._playerWorldX;
-      const _0x17e0bb = this.p.gravityFlipped ? b(this.p.y) - 30 : b(this.p.y) + 30;
-      _0x31584b.explode(10, _0x2248d5, _0x17e0bb);
+      if (!window.enableLDM) {
+        this._landIdx = !this._landIdx;
+        const _0x31584b = this._landIdx ? this._landEmitter1 : this._landEmitter2;
+        const _0x2248d5 = this._scene._playerWorldX;
+        const _0x17e0bb = this.p.gravityFlipped ? b(this.p.y) - 30 : b(this.p.y) + 30;
+        _0x31584b.explode(10, _0x2248d5, _0x17e0bb);
+      }
     }
   }
+  _getparticlecolor(gameObj) {
+    if (Number.isFinite(Number(gameObj?.particleColor))) {
+      return Number(gameObj.particleColor);
+    }
+    if (gameObj?.userCoinId !== undefined) return 0xd0d0d0;
+    if (gameObj?.coinId !== undefined) return 0xffff00;
+    const colororb = {
+      35: 0xffff00,
+      36: 0xffff00,
+      67: 0x00ffff,
+      84: 0x00ffff,
+      1022: 0x00ff00,
+      1330: 0x000000,
+      1332: 0xff0000,
+      1333: 0xff0000,
+      140: 0xff00ff,
+      141: 0xff00ff,
+      1704: 0x00ff00,
+      1751: 0xff00ff
+    };
+    return colororb[Number(gameObj?.padId ?? gameObj?.orbId)] ?? this._primaryColor();
+  }
+
+  _orbpadHitEffect(gameObj) {
+    if (!gameObj || this._scene?._editorPlaytestActive || window.enableLDM) return;
+
+    const scene = this._scene;
+    const worldX = Number(gameObj.x);
+    const worldY = Number(gameObj.y);
+    if (!Number.isFinite(worldX) || !Number.isFinite(worldY)) return;
+
+    const color = this._getparticlecolor(gameObj);
+    const isPad = gameObj.type === jumpPadType;
+    const maxRadius = isPad ? 82 : 68;
+    const graphics = scene.add.graphics().setDepth(15).setBlendMode(S);
+    this._gameLayer.topContainer.add(graphics);
+    const followObject = () => {
+      const currentX = Number(gameObj.x);
+      const currentY = Number(gameObj.y);
+      if (Number.isFinite(currentX) && Number.isFinite(currentY)) {
+        graphics.setPosition(currentX, b(currentY));
+      }
+    };
+    followObject();
+    scene.events.on("postupdate", followObject);
+    const state = { progress: 0 };
+
+    scene.tweens.add({
+      targets: state,
+      progress: 1,
+      duration: 300,
+      ease: "Quad.Out",
+      onUpdate: () => {
+        const radius = 10 + state.progress * (maxRadius - 10);
+        const alpha = Math.max(0, 1 - state.progress);
+        graphics.clear();
+        graphics.setAlpha(1);
+        graphics.fillStyle(color, alpha);
+        graphics.fillCircle(0, 0, radius);
+      },
+      onComplete: () => {
+        scene.events.off("postupdate", followObject);
+        graphics.destroy();
+      }
+    });
+  }
+
+  playGravityEffect(toUp) {
+    if (this._scene?._editorPlaytestActive || window.enableLDM || !this._scene) return;
+    const scene = this._scene;
+    const color = toUp ? 0xffff00 : 0x00ffff;
+    const lineCount = 14;
+    const sWidth = typeof screenWidth !== "undefined" ? screenWidth : (scene.scale?.width || 100);
+    const sHeight = typeof screenHeight !== "undefined" ? screenHeight : (scene.scale?.height || 600);
+    const step = (sWidth - 60) / lineCount;
+
+    const startY = toUp ? sHeight + 95 : -95;
+    const targetY = toUp ? -95 : sHeight + 95;
+
+    const container = scene.add.container(0, startY).setDepth(30).setScrollFactor(0);
+
+    for (let i = 0; i < lineCount; i++) {
+      const lineX = 32 - sWidth * 0 + i * step + Math.random() * step;
+      const yOff = (Math.random() * 1 - 1) * 10;
+      const scaleX = Math.random() * 14 + 2;
+      const scaleY = Math.random() * 1 + 2;
+      const alpha = (60 + Math.random() * 60) / 255;
+      const spr = scene.add.image(lineX, yOff, "gravityLine_001")
+        .setTint(color)
+        .setScale(scaleX, scaleY)
+        .setAlpha(alpha)
+        .setBlendMode(Phaser.BlendModes.ADD)
+        .setFlipY(!toUp);
+      container.add(spr);
+    }
+
+    scene.tweens.add({
+      targets: container,
+      y: targetY,
+      alpha: 0,
+      duration: 400,
+      ease: "Quad.Out",
+      onComplete: () => {
+        container.destroy();
+      }
+    });
+  }
+
   killPlayer() {
-    if (this.p.isDead) {
+    if (this.p.isDead || this._scene._macroBot?.playing) {
       return;
     }
     this.p.isDead = true;
@@ -2170,11 +2506,12 @@ if (this.p.isFlying || this.p.isUfo) {
       if (this._dashAnimationSprite) this._dashAnimationSprite.setVisible(false);
       return;
     }
+
     const _0x3f4b84 = this._scene;
     const _0x3f0446 = _0x3f4b84._getMirrorXOffset(_0x3f4b84._playerWorldX - _0x3f4b84._cameraX);
     const _0x53ac5b = b(this.p.y) + this._lastCameraY;
     const _0x281e43 = 0.9;
-    _0x3f4b84.add.particles(_0x3f0446, _0x53ac5b, "GJ_WebSheet", {
+    this._deathBurstEmitter = _0x3f4b84.add.particles(_0x3f0446, _0x53ac5b, "GJ_WebSheet", {
       frame: "square.png",
       speed: {
         min: 200,
@@ -2199,7 +2536,7 @@ if (this.p.isFlying || this.p.isUfo) {
       quantity: 100,
       stopAfter: 100,
       blendMode: S,
-      tint: window.mainColor,
+      tint: this._primaryColor(),
       x: {
         min: -20,
         max: 20
@@ -2210,22 +2547,32 @@ if (this.p.isFlying || this.p.isUfo) {
       }
     }).setScrollFactor(0).setDepth(15);
     const _0x438d80 = _0x3f4b84.add.graphics().setScrollFactor(0).setDepth(15).setBlendMode(S);
+    this._deathFlashGraphics = _0x438d80;
     const _0x4683eb = {
       t: 0
     };
-    _0x3f4b84.tweens.add({
+    const shrink = false;
+    this._deathFlashTween = _0x3f4b84.tweens.add({
       targets: _0x4683eb,
       t: 1,
-      duration: 500,
-      ease: "Quad.Out",
+      duration: 300,
+      ease: shrink ? "Quad.In" : "Quad.Out",
       onUpdate: () => {
-        const _0x39f32 = 18 + _0x4683eb.t * 144;
-        const _0xc8c1 = 1 - _0x4683eb.t;
+        const radius = (shrink ? 90 : 14) + _0x4683eb.t * (shrink ? -76 : 76);
+        const alpha = Math.max(0, 1 - _0x4683eb.t * _0x4683eb.t);
         _0x438d80.clear();
-        _0x438d80.fillStyle(window.mainColor, _0xc8c1);
-        _0x438d80.fillCircle(_0x3f0446, _0x53ac5b, _0x39f32);
+        _0x438d80.fillStyle(this._primaryColor(), alpha);
+        _0x438d80.fillCircle(_0x3f0446, _0x53ac5b, radius);
       },
-      onComplete: () => _0x438d80.destroy()
+      onComplete: () => {
+        if (this._deathFlashGraphics === _0x438d80) {
+          this._deathFlashGraphics = null;
+        }
+        if (this._deathFlashTween) {
+          this._deathFlashTween = null;
+        }
+        _0x438d80.destroy();
+      }
     });
     this._createExplosionPieces(_0x3f0446, _0x53ac5b, _0x281e43);
     this.setCubeVisible(false);
@@ -2334,7 +2681,7 @@ if (this.p.isFlying || this.p.isUfo) {
             quantity: 1,
             emitting: true,
             blendMode: S,
-            tint: window.mainColor,
+            tint: this._primaryColor(),
             emitCallback: _0x2f7fc7 => {
               _0x2f7fc7.x = _0x5e5fa8.x + (Math.random() * 2 - 1) * 3 * 2;
               _0x2f7fc7.y = _0x5e5fa8.y + (Math.random() * 2 - 1) * 3 * 2;
@@ -2360,6 +2707,9 @@ if (this.p.isFlying || this.p.isUfo) {
     this._explosionTexKey = _0xd0201e;
   }
   updateExplosionPieces(_0x1c8c6d) {
+    if (this._deathAnimationPaused) {
+      return;
+    }
     if (!this._explosionPieces || this._explosionPieces.length === 0) {
       return;
     }
@@ -2410,7 +2760,46 @@ if (this.p.isFlying || this.p.isUfo) {
       this._cleanupExplosion();
     }
   }
+  setDeathAnimationPaused(paused) {
+    const shouldPause = !!paused;
+    this._deathAnimationPaused = shouldPause;
+
+    if (this._deathBurstEmitter) {
+      this._deathBurstEmitter.timeScale = shouldPause ? 0 : 1;
+    }
+
+    if (this._explosionPieces) {
+      for (const piece of this._explosionPieces) {
+        if (piece?.particle) {
+          piece.particle.timeScale = shouldPause ? 0 : 1;
+        }
+      }
+    }
+
+    if (this._deathFlashTween) {
+      if (shouldPause) {
+        this._deathFlashTween.pause?.();
+      } else {
+        this._deathFlashTween.resume?.();
+      }
+    }
+  }
   _cleanupExplosion() {
+    if (this._deathFlashTween) {
+      this._deathFlashTween.stop?.();
+      this._deathFlashTween = null;
+    }
+    if (this._deathFlashGraphics) {
+      this._deathFlashGraphics.destroy?.();
+      this._deathFlashGraphics = null;
+    }
+    if (this._deathBurstEmitter) {
+      this._deathBurstEmitter.stop?.();
+      this._deathBurstEmitter.destroy?.();
+      this._deathBurstEmitter = null;
+    }
+    this._deathAnimationPaused = false;
+
     if (this._explosionPieces) {
       for (const _0x59172d of this._explosionPieces) {
         if (_0x59172d.particle) {
@@ -2457,7 +2846,8 @@ if (this.p.isFlying || this.p.isUfo) {
       portal_mini_on: "04",
       portal_mini_off: "04",
       portal_dual_on: "05",
-      portal_dual_off: "05"
+      portal_dual_off: "05",
+      portal_teleport: "06"
     };
 
     const typeStr = portalShineMap[portalType] || ((type === 1) ? "02" : "01");
@@ -2601,10 +2991,13 @@ if (this.p.isFlying || this.p.isUfo) {
     return fixedKey;
   }
 
-  _createPortalShineSprite(scene, x, y, frameName, rotationDegrees = 0) {
+  _createPortalShineSprite(scene, x, y, frameName, rotationDegrees = 0, flipX = false, flipY = false) {
     const correctedTextureKey = this._getCorrectedPortalShineTextureKey(scene, frameName);
     if (correctedTextureKey) {
-      return scene.add.image(x, y, correctedTextureKey).setAngle(rotationDegrees || 0);
+      const correctedSprite = scene.add.image(x, y, correctedTextureKey).setAngle(rotationDegrees || 0);
+      if (correctedSprite?.setFlipX) correctedSprite.setFlipX(!!flipX);
+      if (correctedSprite?.setFlipY) correctedSprite.setFlipY(!!flipY);
+      return correctedSprite;
     }
 
     let shineSprite = null;
@@ -2619,8 +3012,8 @@ if (this.p.isFlying || this.p.isUfo) {
 
     const visualPropsObject = {
       rot: rotationDegrees || 0,
-      flipX: false,
-      flipY: false,
+      flipX: !!flipX,
+      flipY: !!flipY,
       scale: 1
     };
 
@@ -2635,12 +3028,16 @@ if (this.p.isFlying || this.p.isUfo) {
 
   _playPortalShine(_0x49e81f, type = 1) {
     const _0x4ed8ff = this._scene;
-    const _0xf31b0d = _0x49e81f.x;
-    const _0x3824c0 = b(_0x49e81f.portalY);
+    const portalX = Number(_0x49e81f.portalX);
+    const portalY = Number(_0x49e81f.portalY);
+    const _0xf31b0d = Number.isFinite(portalX) ? portalX : _0x49e81f.x;
+    const _0x3824c0 = b(Number.isFinite(portalY) ? portalY : _0x49e81f.y);
     const shineFrames = this._getPortalShineFrames(_0x49e81f, type);
+    const flipX = !!(_0x49e81f.flipX || _0x49e81f.portalFlipX);
+    const flipY = !!(_0x49e81f.flipY || _0x49e81f.portalFlipY);
 
     for (const shineDef of shineFrames) {
-      const pieceSize = this._createPortalShineSprite(_0x4ed8ff, _0xf31b0d, _0x3824c0, shineDef.frame, _0x49e81f.rotationDegrees);
+      const pieceSize = this._createPortalShineSprite(_0x4ed8ff, _0xf31b0d, _0x3824c0, shineDef.frame, _0x49e81f.rotationDegrees, flipX, flipY);
       if (!pieceSize) {
         continue;
       }
@@ -2665,6 +3062,251 @@ if (this.p.isFlying || this.p.isUfo) {
       });
     }
   }
+  _getSlopeHitSize(playerSize, waveHitSize) {
+    return this.p.isWave ? waveHitSize : playerSize;
+ }
+  _slopeRideY(gameObj, surfaceY, angle, playerSize, above) {
+    return above ? surfaceY + playerSize : surfaceY - playerSize;
+  }
+  _slopeReached(pEdge, surfaceY, gamemodeAddition, above) {
+    if (window.slopeReachGuard === false) return true;
+    if (this.p.onGround) return true;
+    return above ? pEdge <= surfaceY + gamemodeAddition
+                 : pEdge >= surfaceY - gamemodeAddition;
+  }
+  _slopeBackWallHit(gameObj, pieceWidth, playersY, surfaceY) {
+    if (window.slopeBackWall === false) return false;
+    const ty = gameObj.slopeType;
+    if (ty === null || ty === undefined) return false;
+    const halfW = (gameObj.w || 0) / 2;
+    const halfH = (gameObj.h || 0) / 2;
+    if (!(halfW > 0) || !(halfH > 0)) return false;
+    if (surfaceY !== null && surfaceY !== undefined) {
+      const insideSolid = gameObj.slopeSolidBelow
+        ? (playersY < surfaceY)
+        : (playersY > surfaceY);
+      if (!insideSolid) return false;
+    }
+    const wallW = 2;
+    const wallLeft = gameObj.gdWallOnLeft
+      ? (gameObj.x - halfW)
+      : (gameObj.x + halfW - wallW);
+    const wallRight = wallLeft + wallW;
+    const boxBot = gameObj.y - halfH;
+    const boxTop = gameObj.y + halfH;
+    const inner = 9;
+    return (pieceWidth + inner > wallLeft) && (pieceWidth - inner < wallRight)
+        && (playersY + inner > boxBot) && (playersY - inner < boxTop);
+  }
+  _slopeFlatCapLand(gameObj, pieceWidth, playersY, playersLastY, playerSize, gamemodeAddition) {
+    if (window.slopeFlatCap === false) return null;
+    const ty = gameObj.slopeType;
+    if (ty === null || ty === undefined) return null;
+    if (this.p.isWave) return null;
+    const halfW = (gameObj.w || 0) / 2;
+    const halfH = (gameObj.h || 0) / 2;
+    if (!(halfW > 0) || !(halfH > 0)) return null;
+    if (pieceWidth <= gameObj.x - halfW || pieceWidth >= gameObj.x + halfW) return null;
+    const boxTop = gameObj.y + halfH;
+    const boxBot = gameObj.y - halfH;
+    const capAtTop = !!gameObj.gdSolidAbove;
+    const gFlip = this.p.gravityFlipped;
+    if (capAtTop === gFlip) return null;
+    const face = capAtTop ? boxTop : boxBot;
+    const feet = capAtTop
+      ? playersY - playerSize + gamemodeAddition
+      : playersY + playerSize - gamemodeAddition;
+    const lastFeet = capAtTop
+      ? playersLastY - playerSize + gamemodeAddition
+      : playersLastY + playerSize - gamemodeAddition;
+    const falling = capAtTop ? (this.p.yVelocity <= 0) : (this.p.yVelocity >= 0);
+    if (!falling && !this.p.onGround) return null;
+    const crossed = capAtTop
+      ? (feet <= face && (lastFeet >= face || this.p.onGround))
+      : (feet >= face && (lastFeet <= face || this.p.onGround));
+    if (!crossed) return null;
+    if (Math.abs(face - feet) > playerSize) return null;
+    return { landed: true, died: false, candidate: {
+      y: capAtTop ? face + playerSize : face - playerSize,
+      onCeiling: !capAtTop,
+      collideBottom: capAtTop ? face : null,
+      collideTop: capAtTop ? null : face,
+      slopeAngle: 0, blocked: true } };
+  }
+  _handleSlopeCollision(gameObj, pieceWidth, playersY, playersLastY, left, right, top, bottom, playerSize, waveHitSize, gamemodeAddition, previousWorldX) {
+    const surfaceY = gameObj.getSlopeSurfaceY(pieceWidth);
+    if (surfaceY === null) return { landed: false, died: false };
+    const lastSurfaceY = previousWorldX === undefined
+      ? surfaceY
+      : (gameObj.getSlopeSurfaceY(previousWorldX) ?? surfaceY);
+    if (this._slopeBackWallHit(gameObj, pieceWidth, playersY, surfaceY)) {
+      return { landed: false, died: true, immediate: true, reason: 'slope-backwall' };
+    }
+    const capLand = this._slopeFlatCapLand(
+      gameObj, pieceWidth, playersY, playersLastY, playerSize, gamemodeAddition);
+    if (capLand) return capLand;
+    const angle = gameObj.getSlopeAngleRad();
+    const isCeilSlope = !gameObj.slopeSolidBelow;
+
+    if (this.p.isWave) {
+      const waveHalf = this.p.isMini ? 6 : 9;
+      const insideSolid = gameObj.slopeSolidBelow
+        ? (playersY - waveHalf < surfaceY)
+        : (playersY + waveHalf > surfaceY);
+      if (insideSolid) return { landed: false, died: true, immediate: true };
+      return { landed: false, died: false };
+    }
+
+    const pLow = playersY - playerSize + gamemodeAddition;
+    const pHigh = playersY + playerSize - gamemodeAddition;
+    const pLastLow = playersLastY - playerSize + gamemodeAddition;
+    const pLastHigh = playersLastY + playerSize - gamemodeAddition;
+    const _tanSpeed = playerSpeed * (window.slopeTangentD !== undefined ? window.slopeTangentD : d);
+    const tangent = Math.tan(angle) * _tanSpeed;
+
+    if (this.p.isFlying && !this.p.isUfo) {
+      const gFlip = this.p.gravityFlipped;
+      const actsAsFloor = (!isCeilSlope && !gFlip) || (isCeilSlope && gFlip);
+      const snapAbove = actsAsFloor !== gFlip;
+      const stickRest = this.p.onGround && !this.p.upKeyDown;
+      const stickPush = this.p.onGround && this.p.upKeyDown;
+      if (snapAbove) {
+        const crossedDown = pLastLow >= surfaceY - gamemodeAddition && pLow < surfaceY;
+        if ((this.p.yVelocity <= 0 || (gFlip ? stickPush : stickRest) || crossedDown) &&
+            pLow >= surfaceY - playerSize && pLow <= surfaceY + gamemodeAddition) {
+          if (this._slopeRiding && this._slopeExitVel > 0 && tangent < 0) {
+            return { landed: false, died: false };
+          }
+          return { landed: true, died: false, candidate: {
+            y: this._slopeRideY(gameObj, surfaceY, angle, playerSize, true),
+            onCeiling: false, collideBottom: surfaceY, collideTop: null,
+            slopeAngle: angle, tangent: tangent, ride: true, ridePush: gFlip } };
+        }
+        return { landed: false, died: false };
+      }
+      const crossedUp = pLastHigh <= surfaceY + gamemodeAddition && pHigh > surfaceY;
+      if ((this.p.yVelocity >= 0 || (gFlip ? stickRest : stickPush) || crossedUp) &&
+          pHigh >= surfaceY - playerSize * 1.5 && pHigh <= surfaceY + playerSize) {
+        if (this._slopeRiding && this._slopeExitVel < 0 && tangent > 0) {
+          return { landed: false, died: false };
+        }
+        return { landed: true, died: false, candidate: {
+          y: this._slopeRideY(gameObj, surfaceY, angle, playerSize, false),
+          onCeiling: true, collideBottom: null, collideTop: surfaceY,
+          slopeAngle: angle, tangent: tangent, ride: true, ridePush: !gFlip } };
+      }
+      return { landed: false, died: false };
+    }
+
+    const rideable = isCeilSlope === this.p.gravityFlipped;
+
+    if (!isCeilSlope) {
+      if (!rideable) {
+        if (pLow < surfaceY && pLow >= surfaceY - playerSize) {
+          return { landed: true, died: false, candidate: {
+            y: this._slopeRideY(gameObj, surfaceY, angle, playerSize, true),
+            onCeiling: false, collideBottom: surfaceY, collideTop: null,
+            slopeAngle: angle, blocked: true } };
+        }
+        if (pLow < surfaceY - playerSize && pLastLow < surfaceY - playerSize) {
+          return { landed: false, died: true };
+        }
+        return { landed: false, died: false };
+      }
+      if ((pLastLow >= lastSurfaceY || this.p.onGround) && (this.p.yVelocity <= 0 || this.p.onGround)) {
+        if (pLow >= surfaceY - playerSize && this._slopeReached(pLow, surfaceY, gamemodeAddition, true)) {
+          if (this._slopeRiding && this._slopeExitVel > 0 && tangent < 0) {
+            return { landed: false, died: false };
+          }
+          return { landed: true, died: false, candidate: {
+            y: this._slopeRideY(gameObj, surfaceY, angle, playerSize, true),
+            onCeiling: false, collideBottom: surfaceY, collideTop: null,
+            slopeAngle: angle, tangent: tangent, ride: true } };
+        }
+        return { landed: false, died: false };
+      }
+      if (pLow < surfaceY - playerSize && pLastLow < surfaceY - playerSize) {
+        return { landed: false, died: true };
+      }
+      return { landed: false, died: false };
+    }
+
+    if (!rideable) {
+      if (pHigh > surfaceY && pHigh <= surfaceY + playerSize) {
+        return { landed: true, died: false, candidate: {
+          y: this._slopeRideY(gameObj, surfaceY, angle, playerSize, false),
+          onCeiling: true, collideBottom: null, collideTop: surfaceY,
+          slopeAngle: angle, blocked: true } };
+      }
+      if (pHigh > surfaceY + playerSize && pLastHigh > surfaceY + playerSize) {
+        return { landed: false, died: true };
+      }
+      return { landed: false, died: false };
+    }
+    if ((pLastHigh <= lastSurfaceY || this.p.onGround) && (this.p.yVelocity >= 0 || this.p.onGround)) {
+      if (pHigh <= surfaceY + playerSize && this._slopeReached(pHigh, surfaceY, gamemodeAddition, false)) {
+        if (this._slopeRiding && this._slopeExitVel < 0 && tangent > 0) {
+          return { landed: false, died: false };
+        }
+        return { landed: true, died: false, candidate: {
+          y: this._slopeRideY(gameObj, surfaceY, angle, playerSize, false),
+          onCeiling: true, collideBottom: null, collideTop: surfaceY,
+          slopeAngle: angle, tangent: tangent, ride: true } };
+      }
+      return { landed: false, died: false };
+    }
+    if (pHigh > surfaceY + playerSize && pLastHigh > surfaceY + playerSize) {
+      return { landed: false, died: true };
+    }
+    return { landed: false, died: false };
+  }
+  _slopeLaunchMultiplier(angleRad) {
+    const num = window.slopeLaunchNum !== undefined ? window.slopeLaunchNum : 0.8;
+    const cap = window.slopeLaunchCap !== undefined ? window.slopeLaunchCap : 1.1;
+    const gain = window.slopeLaunchGain !== undefined ? window.slopeLaunchGain : 1.4;
+    const acute = Math.atan(Math.abs(Math.tan(angleRad || 0)));
+    if (!(acute > 1e-6)) return cap * gain;
+    return Math.min(num / acute, cap) * gain;
+  }
+  _slopeExitScale() {
+    const rampTime = window.slopeRampTime !== undefined ? window.slopeRampTime : 0.1;
+    const rampFloor = window.slopeRampFloor !== undefined ? window.slopeRampFloor : 0.4;
+    const held = (this._slopeContactFrames || 0) / 240;
+    const ramp = held < rampTime ? Math.max(held / rampTime, rampFloor) : 1;
+    const modeScale = (this.p.isFlying || this.p.isUfo || this.p.isWave
+      || this.p.isSwing || this.p.isBall) ? 0.75 : 1;
+    return this._slopeLaunchMultiplier(this._prevSlopeAngle) * modeScale * ramp;
+  }
+  _applySlopeExitVelocity() {
+    if (this._slopeExitVel === null) return;
+    if (this._skipSlopeExit) return;
+    if (this.p.isFlying && !this.p.isUfo) {
+      if (!this.p.upKeyDown || this._slopeRidePush) {
+        const shipCap = window.slopeShipCap !== undefined ? window.slopeShipCap : 16;
+        const shipVel = this._slopeExitVel * this._slopeExitScale();
+        const shipDir = shipVel >= 0 ? 1 : -1;
+        if (shipVel * shipDir <= this.p.yVelocity * shipDir) return;
+        this.p.yVelocity = Math.max(-shipCap, Math.min(shipCap, Math.round(shipVel * 1000) / 1000));
+      }
+      return;
+    }
+    if (this.p.isJumping) return;
+    const exitScale = this._slopeExitScale();
+    const exitCap = this.p.isSwing
+      ? (window.slopeSwingCap !== undefined ? window.slopeSwingCap : 13)
+      : (window.slopeExitCap !== undefined ? window.slopeExitCap : 30);
+    const exitVel = this._slopeExitVel * exitScale;
+    const dir = exitVel >= 0 ? 1 : -1;
+    if (exitVel * dir <= this.p.yVelocity * dir) return;
+    this.p.yVelocity = Math.max(-exitCap, Math.min(exitCap, Math.round(exitVel * 1000) / 1000));
+    this.p.onGround = false;
+    this.p.canJump = false;
+    const rising = this.p.gravityFlipped ? this.p.yVelocity < 0 : this.p.yVelocity > 0;
+    const launchedClear = Math.abs(this.p.yVelocity) > p * 2;
+    if (rising && launchedClear && !this.p.isWave && !this.p.isUfo && !this.p.isSpider && !this.p.isRobot && !this.rotateActionActive) {
+      this.runRotateAction();
+    }
+  }
   _checkSnapJump(_0x1f801b) {
     const _0x483058 = [{
       dx: 240,
@@ -2677,7 +3319,7 @@ if (this.p.isFlying || this.p.isUfo) {
       dy: 120
     }];
     const _0x2b806a = this._lastLandObject;
-    if (_0x2b806a && _0x2b806a !== _0x1f801b && _0x2b806a.type === solidType) {
+    if (_0x2b806a && _0x2b806a !== _0x1f801b && (_0x2b806a.type === solidType || _0x2b806a.type === slopeType)) {
       const _0x34ef27 = _0x2b806a.x;
       const _0x4652bb = _0x2b806a.y;
       const _0x5de781 = _0x1f801b.x;
@@ -2723,6 +3365,9 @@ if (this.p.isFlying || this.p.isUfo) {
       this.p.yVelocity *= _0x11bbde;
       this.p.onGround = false;
       this.p.canJump = false;
+      if (this.p.isBall) {
+        this.p.ballShouldRotate = true;
+      }
   }
   runRotateAction() {
     this.rotateActionActive = true;
@@ -2783,20 +3428,39 @@ if (this.p.isFlying || this.p.isUfo) {
     return out + out;
   }
   updateGroundRotation(_0x5c24f7) {
-    if (this.p.isBall || this.p.isWave || this.p.isSpider || this.p.isRobot) {
+    if (this.p.isBall || this.p.isWave) {
       return;
     }
-    let _0x183c2a = this.convertToClosestRotation();
+    let _0x183c2a = this._onSlopeAngle !== null ? this._onSlopeAngle : this.convertToClosestRotation();
     let _0x108955 = 0.47250000000000003;
     let _0x17a9a6 = Math.min(_0x5c24f7 * 1, _0x108955 * _0x5c24f7);
     this._rotation = this.slerp2D(this._rotation, _0x183c2a, _0x17a9a6);
   }
   updateBallRoll(_0x1dd8af, onSurface) {
-    const gravityDir = this.p.gravityFlipped ? -1 : 1;
-	  const rollDir = this.p.mirrored ? -gravityDir : gravityDir;
-    const speedFactor = onSurface ? 0.5 : 0.35;
+    if (!this.p.ballShouldRotate) {
+      return;
+    }
+    let rollDir = this.p.ballNormalRotate || 1;
+    if (this.p.ballRotateOpposite) {
+      rollDir = -rollDir;
+    }
+    const groundSpeedFactor = 0.48;
+    let airSpeedFactor = this.p.ballRotateOpposite ? 0.27 : 0.35;
+    if (this.p.isDashing) {
+      const dashSpeed = Math.abs(this.p.dashYVelocity || this.p.yVelocity || 0);
+      const speedScale = Math.max(0.15, Math.min(1, dashSpeed / 24));
+      airSpeedFactor = 0.32 + speedScale * 0.32;
+    } else if (this.p.ballHitPad) {
+      airSpeedFactor *= 1.25;
+    }
+    const speedFactor = onSurface ? groundSpeedFactor : airSpeedFactor;
+    let bidenblast= 1;
+    if (this.p.ballRotation2 > 0) {
+      bidenblast= 2.1;
+      this.p.ballRotation2 -= 1;
+    }
     const miniRollScale = this.p.isMini ? 1 / 0.8 : 1;
-    this._rotation += _0x1dd8af / (g / 2) * gravityDir * speedFactor * miniRollScale;
+    this._rotation += _0x1dd8af / (g / 2) * rollDir * speedFactor * bidenblast* miniRollScale;
   }
   updateShipRotation(_0x217ad3) {
     let _0x48f422 = -(this.p.y - this.p.lastY);
@@ -2808,12 +3472,43 @@ if (this.p.isFlying || this.p.isUfo) {
       this._rotation = this.slerp2D(this._rotation, _0x5e6a2b, _0x1857d4);
     }
   }
+  breakabletheblock(gameObj) {
+    if (!gameObj) return false;
+    if (parseInt(gameObj.objid ?? 0, 10) !== 143) return false;
+    const linkedObjectId = Number.isInteger(gameObj._eeObjectId) ? gameObj._eeObjectId : null;
+    if (linkedObjectId === null) return false;
+    return this._gameLayer?._breakblock?.(linkedObjectId) ?? false;
+  }
+
   playerIsFalling() {
     if (this.p.gravityFlipped) {
       return this.p.yVelocity > p;
     } else {
       return this.p.yVelocity < p;
     }
+  }
+    _applySlopeJumpBoost() {
+    if (window.slopeJumpBoost === false) return;
+    if (this._slopeExitVel === null || this._slopeExitVel === undefined) return;
+    const base = this.p.yVelocity;
+    if (!base) return;
+    const dir = base >= 0 ? 1 : -1;
+    const contact = this._slopeExitVel * this._slopeExitScale();
+    if (contact * dir <= 0) return;
+    const cap = base * 1.4;
+    let v = base + contact * 0.25;
+    if (dir > 0) { if (v > cap) v = cap; }
+    else { if (v < cap) v = cap; }
+    this.p.yVelocity = v;
+  }
+    _gravBaseForSpeed() {
+    if (window.speedGravity === false) return p;
+    if (typeof SpeedPortal === 'undefined' || typeof playerSpeed !== 'number') return p;
+    const sp = playerSpeed;
+    if (sp <= (SpeedPortal.HALF + SpeedPortal.ONE_TIMES) / 2) return 1.880398;
+    if (sp <= (SpeedPortal.ONE_TIMES + SpeedPortal.TWO_TIMES) / 2) return p;
+    if (sp <= (SpeedPortal.TWO_TIMES + SpeedPortal.THREE_TIMES) / 2) return 1.914398;
+    return 1.922398;
   }
   updateJump(_0x3d1c6f) {
     if (this.p.pendingVelocity !== null) {
@@ -2832,7 +3527,7 @@ if (this.p.isFlying || this.p.isUfo) {
     if (this.p.isFlying) {
       this._updateFlyJump(_0x3d1c6f);
     } else if (this.p.isWave) {
-      this._updateWaveJump();
+      this._updateWaveJump(_0x3d1c6f);
     } else if (this.p.isBall) {
       this._updateBallJump(_0x3d1c6f);
     } else if (this.p.isUfo) {
@@ -2848,9 +3543,11 @@ if (this.p.isFlying || this.p.isUfo) {
       this.p.upKeyPressed = false;
       this.p.queuedHold = false;
       this.p.yVelocity = this.flipMod() * 22.360064 * (this.p.isMini ? 0.8 : 1);
+      this._applySlopeJumpBoost();
       this.runRotateAction();
     } else if (this.p.isJumping) {
-      this.p.yVelocity -= p * _0x3d1c6f * this.flipMod();
+      const gravityScale = this.p.isMini ? 0.975 : 1;
+      this.p.yVelocity -= p * _0x3d1c6f * gravityScale * this.flipMod();
       if (this.playerIsFalling()) {
         this.p.isJumping = false;
         this.p.onGround = false;
@@ -2859,7 +3556,8 @@ if (this.p.isFlying || this.p.isUfo) {
       if (this.playerIsFalling()) {
         this.p.canJump = false;
       }
-      this.p.yVelocity -= p * _0x3d1c6f * this.flipMod();
+      const gravityScale = this.p.isMini ? 0.957 : 1; //temp
+      this.p.yVelocity -= p * _0x3d1c6f * gravityScale * this.flipMod();
       if (this.p.gravityFlipped) {
         this.p.yVelocity = Math.min(this.p.yVelocity, 30);
       } else {
@@ -2881,13 +3579,20 @@ if (this.p.isFlying || this.p.isUfo) {
     if (!(this.p.isBall || this.p.isSpider)) return false;
     if (!this.p.upKeyPressed) return false;
     if (!(this.p.canJump || this.p.onGround || this.p.onCeiling)) return false;
+    return this._isTouchingAvailableOrbForInput(false);
+  }
+  _shouldPrioritizeUfoOrbInput() {
+    return !!(this.p.isUfo && this.p.upKeyPressed && this._isTouchingAvailableOrbForInput(true));
+  }
+  _isTouchingAvailableOrbForInput(requireUnconsumedPress = true) {
+    if (requireUnconsumedPress && this.p._orbActivationConsumedForPress) return false;
 
     const playerWorldX = this._scene?._playerWorldX ?? centerX;
     const playerSize = this.p.isMini ? 18 : 30;
     const nearbyObjects = this._gameLayer?.getNearbySectionObjects?.(playerWorldX) || [];
 
     for (const gameObj of nearbyObjects) {
-      if (!gameObj || gameObj.type !== jumpRingType || gameObj.activated) continue;
+      if (!gameObj || gameObj.type !== jumpRingType || this._isObjectActivated(gameObj)) continue;
 
       const hasCircleHitbox = gameObj.hitbox_radius !== undefined && gameObj.hitbox_radius !== null;
       if (hasCircleHitbox) {
@@ -2926,18 +3631,26 @@ if (this.p.isFlying || this.p.isUfo) {
     if (this.p.upKeyDown) {
       _0x203040 = -1;
     }
-    if (!this.p.upKeyDown && !this.playerIsFalling()) {
+    let isFalling = this.playerIsFalling();
+    if (this._scene?._isDual) {
+      if (this.p.gravityFlipped) {
+        isFalling = this.p.yVelocity > p;
+      } else {
+        isFalling = this.p.yVelocity < -p; 
+      }
+    }
+    if (!this.p.upKeyDown && !isFalling && !this.p._slopeBounceActive) {
       _0x203040 = 1.2;
     }
     let _0x2d237f = 0.4;
-    if (this.p.upKeyDown && this.playerIsFalling()) {
+    if (this.p.upKeyDown && isFalling) {
       _0x2d237f = 0.5;
     }
     this.p.yVelocity -= p * _0x130c46 * this.flipMod() * _0x203040 * _0x2d237f * _shipMiniScale;
     if (this.p.upKeyDown) {
       this.p.onGround = false;
     }
-    if (!this.p.wasBoosted) {
+    if (!this.p.wasBoosted && !this.p._slopeBounceActive) {
       if (this.p.gravityFlipped) {
         this.p.yVelocity = Math.max(this.p.yVelocity, -16 * _shipMiniScale);
         this.p.yVelocity = Math.min(this.p.yVelocity, 12.8 * _shipMiniScale);
@@ -2946,65 +3659,77 @@ if (this.p.isFlying || this.p.isUfo) {
         this.p.yVelocity = Math.min(this.p.yVelocity, 16 * _shipMiniScale);
       }
     }
-  }
-_updateBallJump(_0x2fe319) {
-  const _0x144266 = p * 0.6;
-  if (this._shouldPrioritizeGroundOrbInput()) {
-    return;
-  }
-  if (this.p.upKeyPressed && this.p.canJump) {
-    const _0x47d739 = this.flipMod();
-    this.p.upKeyPressed = false;
-    this.p.yVelocity = _0x47d739 * 22.360064 * (this.p.isMini ? 0.8 : 1);
-    this.flipGravity(!this.p.gravityFlipped);
-    this.p.onGround = false;
-    this.p.canJump = false;
-    this.p.yVelocity *= 0.6;
-    return;
-  }
- if (this.playerIsFalling()) {
-    this.p.canJump = false;
+    if (this.p._slopeBounceActive && (isFalling || this.p.onGround)) {
+      this.p._slopeBounceActive = false;
     }
-    this.p.yVelocity -= _0x144266 * _0x2fe319 * this.flipMod();
-    if (this.p.gravityFlipped) {
-      this.p.yVelocity = Math.min(this.p.yVelocity, 30);
-    } else {
-      this.p.yVelocity = Math.max(this.p.yVelocity, -30);
-    }
-    if (this.playerIsFalling()) {
-      const _0x1439be = this.p.gravityFlipped ? this.p.yVelocity > p * 2 : this.p.yVelocity < -(p * 2);
-      if (_0x1439be) {
+  }
+  _updateBallJump(_0x2fe319) {
+      const _0x144266 = p * 0.6;
+      let prioritizeOrb = this._shouldPrioritizeGroundOrbInput();
+
+      if (!prioritizeOrb && this.p.upKeyPressed && this.p.canJump) {
+        const _0x47d739 = this.flipMod();
+        this.p.upKeyPressed = false;
+        this.p.queuedHold = false;
+        this.p.yVelocity = _0x47d739 * 22.360064 * (this.p.isMini ? 0.8 : 1);
+        this.flipGravity(!this.p.gravityFlipped);
         this.p.onGround = false;
+        this.p.canJump = false;
+        this.p.yVelocity *= 0.6;
+         this._skipSlopeExit = true;
+        return;
+      }
+      
+      if (this.playerIsFalling()) {
+        this.p.canJump = false;
+      }
+      this.p.yVelocity -= _0x144266 * _0x2fe319 * this.flipMod();
+      if (this.p.gravityFlipped) {
+        this.p.yVelocity = Math.min(this.p.yVelocity, 30);
+      } else {
+        this.p.yVelocity = Math.max(this.p.yVelocity, -30);
+      }
+      if (this.playerIsFalling()) {
+        const _0x1439be = this.p.gravityFlipped ? this.p.yVelocity > p * 2 : this.p.yVelocity < -(p * 2);
+        if (_0x1439be) {
+          this.p.onGround = false;
+        }
       }
     }
+  _updateWaveJump(dt) {
+      const _baseSpeed = this.p.isMini ? 22.7700072 : 11.3850036;
+      const _speedMod = (playerSpeed / 11.540004);
+      const _waveVel = _baseSpeed * _speedMod;
+      const isPushingUp = this.p.upKeyDown; 
+      let _0x312a7f = (isPushingUp ? 1 : -1) * this.flipMod() * _waveVel;
+
+      if (this.p.onGround || this.p.onCeiling) {
+          const movingAwayFromCeiling = this.p.onCeiling && !isPushingUp;
+          const movingAwayFromFloor = this.p.onGround && isPushingUp;
+
+          if (movingAwayFromCeiling || movingAwayFromFloor) {
+              this.p.onGround = false;
+              this.p.onCeiling = false;
+          } else {
+              _0x312a7f = 0;
+          }
+      }
+
+      this.p.yVelocity = _0x312a7f;
+      this.p.canJump = false;
+      this.p.isJumping = false;
+
+      const _waveAngle = this.p.isMini ? (62 * Math.PI / 180) : Math.PI / 4;
+      const _targetRotation = _0x312a7f === 0 ? 0 : _0x312a7f > 0 ? -_waveAngle : _waveAngle;
+      const _turnRate = 0.55;
+      const _0x5c24f7 = dt || 0;
+      const _turnT = Math.min(1, _turnRate * _0x5c24f7);
+      this._rotation = this.slerp2D(this._rotation, _targetRotation, _turnT);
   }
-_updateWaveJump() {
-    const _baseSpeed = this.p.isMini ? 22.7720072 : 11.3860036;
-    const _speedMod = (playerSpeed / 11.540004);
-    const _waveVel = _baseSpeed * _speedMod;
-    const isPushingUp = this.p.upKeyDown; 
-    let _0x312a7f = (isPushingUp ? 1 : -1) * this.flipMod() * _waveVel;
-
-    if (this.p.onGround || this.p.onCeiling) {
-        const movingAwayFromCeiling = this.p.onCeiling && !isPushingUp;
-        const movingAwayFromFloor = this.p.onGround && isPushingUp;
-
-        if (movingAwayFromCeiling || movingAwayFromFloor) {
-            this.p.onGround = false;
-            this.p.onCeiling = false;
-        } else {
-            _0x312a7f = 0;
-        }
-    }
-
-    this.p.yVelocity = _0x312a7f;
-    this.p.canJump = false;
-    this.p.isJumping = false;
-
-    const _waveAngle = this.p.isMini ? Math.atan(0.5) : Math.PI / 4;
-    this._rotation = _0x312a7f === 0 ? 0 : _0x312a7f > 0 ? -_waveAngle : _waveAngle;
-}
   _updateRobotJump(dt) {
+    if (!this.rotateActionActive) {
+      this.updateGroundRotation(dt);
+    }
     const dtSec = dt > 1 ? dt / 1000 : dt;
 
     const robotMiniJumpScale = this.p.isMini ? (1 / 1.2) : 1;
@@ -3025,6 +3750,7 @@ _updateWaveJump() {
       this.p.canJump = false;
       this.p.queuedHold = false;
       this.p.yVelocity = this.flipMod() * robotJumpInit;
+      this._applySlopeJumpBoost();
       this.p._robotHold = true;
       this.p._robotHoldTimer = 0;
       this._robotJumpFlameActive = true;
@@ -3082,21 +3808,31 @@ _updateWaveJump() {
   }
   _updateUfoJump(_dt) {
     const _ufoJump = this.p.isMini ? 13.296 : 13.742;
+    const _ufoMini = window.ufoMiniDiv !== undefined ? window.ufoMiniDiv : 0.85;
+    const _ufoFastBase = window.ufoFastGrav !== undefined ? window.ufoFastGrav : 0.525;
+    const _ufoSlowBase = window.ufoSlowGrav !== undefined ? window.ufoSlowGrav : 0.425;
     const _ufoThreshold = 3.832796;
-    const _ufoFastGrav = this.p.isMini ? 0.634524 : 0.540121;
-    const _ufoSlowGrav = this.p.isMini ? 0.421624 : 0.359973;
+    const _ufoFastGrav = this.p.isMini ? _ufoFastBase / _ufoMini : _ufoFastBase;
+    const _ufoSlowGrav = this.p.isMini ? _ufoSlowBase / _ufoMini : _ufoSlowBase;
     const _ufoUpVel = this.p.yVelocity * this.flipMod();
     const _ufoGrav = _ufoUpVel > _ufoThreshold ? _ufoFastGrav : _ufoSlowGrav;
     this.p.yVelocity -= p * _ufoGrav * _dt * this.flipMod();
     if (this.p.upKeyPressed) {
+      const prioritizeOrb = this._shouldPrioritizeUfoOrbInput();
       this.p.upKeyPressed = false;
-      this.p.yVelocity = _ufoJump * this.flipMod();
-      this.p.onGround = false;
-      this.p.canJump = false;
-      this.p.isJumping = true;
-      try {
-        this._flyParticle2Emitter.explode(6, this._scene._playerWorldX, b(this.p.y) + (this.p.gravityFlipped ? -18 : 18));
-      } catch(e) {}
+      if (prioritizeOrb) {
+        this.p.queuedHold = false;
+      } else {
+        this.p.yVelocity = _ufoJump * this.flipMod();
+        this.p.onGround = false;
+        this.p.canJump = false;
+        this.p.isJumping = true;
+        try {
+          if (!window.enableLDM) {
+            this._flyParticle2Emitter.explode(6, this._scene._playerWorldX, b(this.p.y) + (this.p.gravityFlipped ? -18 : 18));
+          }
+        } catch(e) {}
+      }
     }
     if (!this.p.wasBoosted) {
       const _ufoMaxUp = this.p.isMini ? 18.824 : 16;
@@ -3117,6 +3853,16 @@ _updateWaveJump() {
     }
   }
   _getSpiderSearchBounds(obj) {
+    const radius = Number(obj?.hitbox_radius);
+    if (Number.isFinite(radius) && radius > 0) {
+      return {
+        left: obj.x - radius,
+        right: obj.x + radius,
+        lower: obj.y - radius,
+        upper: obj.y + radius
+      };
+    }
+
     const rad = (obj.rotationDegrees || 0) * Math.PI / 180;
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
@@ -3130,6 +3876,37 @@ _updateWaveJump() {
       lower: obj.y - rotatedHalfHeight,
       upper: obj.y + rotatedHalfHeight
     };
+  }
+
+  _findSpiderTeleportHazard(goingUp, playerWorldX, playerSize, targetCenterY) {
+    if (!Number.isFinite(targetCenterY)) return null;
+
+    const xPad = Math.max(9, playerSize - 5);
+    const yPad = xPad;
+    const startY = this.p.y;
+    const fromY = Math.min(startY, targetCenterY);
+    const toY = Math.max(startY, targetCenterY);
+    const nearbyObjects = this._gameLayer.getNearbySectionObjects(playerWorldX);
+    let nearestHazard = null;
+    let nearestDistance = Infinity;
+
+    for (const obj of nearbyObjects) {
+      if (!obj || (obj.type !== hazardType && obj.type !== "hazard")) continue;
+      const bounds = this._getSpiderSearchBounds(obj);
+      if (playerWorldX + xPad <= bounds.left || playerWorldX - xPad >= bounds.right) continue;
+      if (bounds.upper < fromY - yPad || bounds.lower > toY + yPad) continue;
+
+      const entryY = goingUp
+        ? Math.max(startY, bounds.lower)
+        : Math.min(startY, bounds.upper);
+      const distance = Math.abs(entryY - startY);
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
+        nearestHazard = { obj, bounds };
+      }
+    }
+
+    return nearestHazard;
   }
 
   _findSpiderTeleportSurface(goingUp, playerWorldX, playerSize) {
@@ -3173,16 +3950,17 @@ _updateWaveJump() {
   }
 
   _updateSpiderJump(dt) {
+    if (!this.rotateActionActive) {
+      this.updateGroundRotation(dt);
+    }
     const playerSize = this.p.isMini ? 18 : 30;
     const _miniGrav = this.p.isMini ? 1.4 : 1;
     const _gravAmt = p * 0.6 * _miniGrav;
     const canSpiderTeleport = this.p.canJump || this.p.onGround || this.p.onCeiling;
 
-    if (this._shouldPrioritizeGroundOrbInput()) {
-      return;
-    }
+    let prioritizeOrb = this._shouldPrioritizeGroundOrbInput();
 
-    if (this.p.upKeyPressed && canSpiderTeleport) {
+    if (!prioritizeOrb && this.p.upKeyPressed && canSpiderTeleport) {
       this.p.upKeyPressed = false;
       this.p.queuedHold = false;
 
@@ -3192,14 +3970,32 @@ _updateWaveJump() {
 
       if (nearestSurfaceY !== null && Number.isFinite(nearestSurfaceY)) {
         const oldSpiderTeleportY = this.p.y;
+        const normalLandingY = goingUp ? nearestSurfaceY - playerSize : nearestSurfaceY + playerSize;
+        const blockingHazard = this._findSpiderTeleportHazard(goingUp, playerWorldX, playerSize, normalLandingY);
+
+        if (blockingHazard && !window.noClip) {
+          const hazardCenterY = (blockingHazard.bounds.lower + blockingHazard.bounds.upper) / 2;
+          this.p.y = Number.isFinite(hazardCenterY) ? hazardCenterY : normalLandingY;
+          this._spawnSpiderTeleportEffects(oldSpiderTeleportY, this.p.y);
+          this.p.yVelocity = 0;
+          this.p.onGround = false;
+          this.p.canJump = false;
+          this.p.isJumping = false;
+          this.killPlayer();
+          return;
+        }
+
+        this.p.y = normalLandingY;
         if (goingUp) {
-          this.p.y = nearestSurfaceY - playerSize;
           this.flipGravity(true, 1.0);
           this.p.onCeiling = true;
         } else {
-          this.p.y = nearestSurfaceY + playerSize;
           this.flipGravity(false, 1.0);
           this.p.onCeiling = false;
+        }
+        if (blockingHazard && window.noClip) {
+          this.p._spiderTeleportNoclipDeathPending = true;
+          this.p.diedThisFrame = true;
         }
         this._spawnSpiderTeleportEffects(oldSpiderTeleportY, this.p.y);
         this.p.yVelocity = 0;
@@ -3242,21 +4038,177 @@ _updateWaveJump() {
       }
     }
   }
+  _isPortalCollisionType(colType) {
+    const typeStr = String(colType || "");
+    return typeStr.startsWith("portal_") || typeStr === speedType || typeStr === "speed";
+  }
+
+  _rotatedRectanglesOverlap(cx1, cy1, hw1, hh1, rotDeg1, cx2, cy2, hw2, hh2, rotDeg2 = 0) {
+    const makeRect = (cx, cy, hw, hh, rotDeg) => {
+      const rad = (Number(rotDeg) || 0) * Math.PI / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      return {
+        cx,
+        cy,
+        hw,
+        hh,
+        ux: { x: cos, y: sin },
+        uy: { x: -sin, y: cos }
+      };
+    };
+
+    const a = makeRect(cx1, cy1, hw1, hh1, rotDeg1);
+    const b = makeRect(cx2, cy2, hw2, hh2, rotDeg2);
+    const axes = [a.ux, a.uy, b.ux, b.uy];
+    const dx = b.cx - a.cx;
+    const dy = b.cy - a.cy;
+
+    for (const axis of axes) {
+      const centerDistance = Math.abs(dx * axis.x + dy * axis.y);
+      const radiusA =
+        a.hw * Math.abs(axis.x * a.ux.x + axis.y * a.ux.y) +
+        a.hh * Math.abs(axis.x * a.uy.x + axis.y * a.uy.y);
+      const radiusB =
+        b.hw * Math.abs(axis.x * b.ux.x + axis.y * b.ux.y) +
+        b.hh * Math.abs(axis.x * b.uy.x + axis.y * b.uy.y);
+
+      if (centerDistance >= radiusA + radiusB) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  _isPlayerTouchingPortalHitbox(portalObj, playerWorldX, playerWorldY, playerHalfSize, previousWorldX = null, previousWorldY = null) {
+    if (!portalObj) return false;
+
+    const portalHalfW = (Number(portalObj.w) || 0) / 2;
+    const portalHalfH = (Number(portalObj.h) || 0) / 2;
+    const playerHalf = Math.max(0, Number(playerHalfSize) || 0);
+
+    if (portalHalfW <= 0 || portalHalfH <= 0 || playerHalf <= 0) {
+      return false;
+    }
+
+    const portalCenterX = Number(portalObj.x) || 0;
+    const portalCenterY = Number(portalObj.y) || 0;
+    const portalRotation = -(Number(portalObj.rotationDegrees) || 0);
+    const touchesAt = (worldX, worldY) => this._rotatedRectanglesOverlap(
+      portalCenterX,
+      portalCenterY,
+      portalHalfW,
+      portalHalfH,
+      portalRotation,
+      Number(worldX) || 0,
+      Number(worldY) || 0,
+      playerHalf,
+      playerHalf,
+      0
+    );
+
+    if (touchesAt(playerWorldX, playerWorldY)) return true;
+
+    const prevX = Number(previousWorldX);
+    const prevY = Number(previousWorldY);
+    const curX = Number(playerWorldX);
+    const curY = Number(playerWorldY);
+    if (!Number.isFinite(prevX) || !Number.isFinite(prevY) || !Number.isFinite(curX) || !Number.isFinite(curY)) {
+      return false;
+    }
+
+    const dx = curX - prevX;
+    const dy = curY - prevY;
+    const distance = Math.max(Math.abs(dx), Math.abs(dy));
+    if (distance <= 0) return false;
+
+    const rad = portalRotation * Math.PI / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const toLocal = (worldX, worldY) => {
+      const lx = worldX - portalCenterX;
+      const ly = worldY - portalCenterY;
+      return {
+        x: lx * cos + ly * sin,
+        y: lx * -sin + ly * cos
+      };
+    };
+    const start = toLocal(prevX, prevY);
+    const end = toLocal(curX, curY);
+    const segDx = end.x - start.x;
+    const segDy = end.y - start.y;
+    const expandedHalfW = portalHalfW + playerHalf;
+    const expandedHalfH = portalHalfH + playerHalf;
+    let tMin = 0;
+    let tMax = 1;
+    const clipAxis = (startValue, deltaValue, minValue, maxValue) => {
+      if (Math.abs(deltaValue) < 1e-8) {
+        return startValue >= minValue && startValue <= maxValue;
+      }
+      let t1 = (minValue - startValue) / deltaValue;
+      let t2 = (maxValue - startValue) / deltaValue;
+      if (t1 > t2) {
+        const swap = t1;
+        t1 = t2;
+        t2 = swap;
+      }
+      tMin = Math.max(tMin, t1);
+      tMax = Math.min(tMax, t2);
+      return tMin <= tMax;
+    };
+
+    if (clipAxis(start.x, segDx, -expandedHalfW, expandedHalfW) &&
+        clipAxis(start.y, segDy, -expandedHalfH, expandedHalfH)) {
+      return true;
+    }
+
+    const steps = Math.min(12, Math.max(2, Math.ceil(distance / Math.max(1, playerHalf))));
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      if (touchesAt(prevX + dx * t, prevY + dy * t)) return true;
+    }
+
+    return false;
+  }
+
   checkCollisions(_0x2f5078) {
     this.noclipStats.totalFrames++;
     this.p.diedThisFrame = false;
+    if (this.p._spiderTeleportNoclipDeathPending) {
+      this.p.diedThisFrame = true;
+      this.p._spiderTeleportNoclipDeathPending = false;
+    }
+    if (!this.p.upKeyDown || (this.p.upKeyDown && !this.p.wasUpKeyDown)) {
+      this.p._orbActivationConsumedForPress = false;
+    }
     const playerSize = this.p.isMini ? 18 : 30;
     const waveHitSize = this.p.isMini ? 6 : 9;
     const pieceWidth = _0x2f5078 + centerX;
+    const previousWorldX = Number.isFinite(this._lastCollisionWorldX) ? this._lastCollisionWorldX : pieceWidth;
     const playersY = this.p.y;
     const playersLastY = this.p.lastY;
-    const gamemodeAddition = this.p.isFlying || this.p.isWave || this.p.isUfo ? 12 : 20;
+    const previousCollisionWorldY = Number.isFinite(this._lastCollisionWorldY) ? this._lastCollisionWorldY : playersLastY;
+    const gamemodeAddition = this.p.isWave ? 0 : (this.p.isFlying || this.p.isUfo ? 12 : 20);
     this.p.collideTop = 0;
     this.p.collideBottom = 0;
     this.p.onCeiling = false;
     this.p.touchingRing = false;
+    this._onSlopeAngle = null;
+    this._activeSlopeObj = null;
+    this._activeSlopeAngle = null;
     let _0x30410f = false;
     let _boostedThisStep = false;
+    let _teleportedThisStep = false;
+    let _orbInputConsumedThisStep = false;
+    let _touchingTeleportDuringRespawnIgnore = false;
+    let bestSlopeCandidate = null;
+    let bestSlopeGameObj = null;
+    const preferHighestSlopeSurface = !this.p.gravityFlipped;
+    let _slopeKillPending = false;
+    let _snappedSlopeThisFrame = false;
+    let _slopeTangentThisFrame = 0;
+    let _slopeBlockedThisStep = false;
     const _0x198534 = this._gameLayer.getNearbySectionObjects(pieceWidth);
     for (let gameObj of _0x198534) {
       let left = gameObj.x - gameObj.w / 2;
@@ -3284,15 +4236,67 @@ _updateWaveJump() {
       } else {
         _broadPhaseHit = !(pieceWidth + _broadSize <= rotatedLeft) && !(pieceWidth - _broadSize >= rotatedRight) && !(playersY + _broadSize <= rotatedTop) && !(playersY - _broadSize >= rotatedBottom);
       }
+      const _colType = gameObj.type;
+      if (!_broadPhaseHit && _colType === "portal_teleport") {
+        _broadPhaseHit = this._isPlayerTouchingPortalHitbox(gameObj, pieceWidth, playersY, _broadSize, previousWorldX, previousCollisionWorldY);
+      }
       if (_broadPhaseHit) {
-        const _colType = gameObj.type;
-        if (this.p.ignorePortals && (_colType.startsWith("portal_") || _colType === "speed")) {
-          gameObj.activated = true;
+        if (!_hasCircleHitbox && this._isPortalCollisionType(_colType)) {
+          _broadPhaseHit = _colType === "portal_teleport"
+            ? this._isPlayerTouchingPortalHitbox(gameObj, pieceWidth, playersY, _broadSize, previousWorldX, previousCollisionWorldY)
+            : this._isPlayerTouchingPortalHitbox(gameObj, pieceWidth, playersY, _broadSize);
+          if (!_broadPhaseHit) continue;
+        }
+        if (_colType === "portal_teleport" && this._ignoreTeleportUntilClear) {
+          _touchingTeleportDuringRespawnIgnore = true;
+          this._setObjectActivated(gameObj, true);
           continue;
         }
-        if (_colType === "portal_fly") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+        if (this.p.ignorePortals && (_colType.startsWith("portal_") || _colType === "speed")) {
+          if (_colType === "portal_teleport") _touchingTeleportDuringRespawnIgnore = true;
+          this._setObjectActivated(gameObj, true);
+          continue;
+        }
+        const makeportalguide = (_colType.startsWith("portal_") || _colType === "speed") && !this._isObjectActivated(gameObj) && window.enablePortalGuide !== false;
+        if (this._isPortalCollisionType(_colType) && !this._isObjectActivated(gameObj)) {
+          this._orbpadHitEffect(gameObj);
+        }
+        if (_colType === "portal_teleport") {
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
+            this._playPortalShine(gameObj);
+            let targetY = Number(gameObj.teleportTargetY);
+            if (Number.isFinite(targetY)) {
+              const targetX = Number(gameObj.teleportTargetX);
+              const currentCeilingY = this._gameLayer?.getCeilingY?.();
+              if (currentCeilingY !== null && currentCeilingY !== undefined) {
+                const ceilingExitY = currentCeilingY - playerSize - 1;
+                if (targetY >= ceilingExitY) targetY = ceilingExitY;
+              }
+              this._playPortalShine({
+                ...gameObj,
+                x: Number.isFinite(targetX) ? targetX : gameObj.x,
+                portalX: Number.isFinite(targetX) ? targetX : gameObj.portalX,
+                portalY: targetY,
+                flipX: true,
+                portalFlipX: true
+              });
+              this.p.y = targetY;
+              this.p.lastY = targetY;
+              this.p.lastGroundPosY = targetY;
+              if (Math.abs(targetY - playersY) > 0.001) {
+                this.p.onGround = false;
+                this.p.canJump = false;
+              }
+              _boostedThisStep = true;
+              _teleportedThisStep = true;
+              this._lastCollisionWorldY = targetY;
+              break;
+            }
+          }
+        } else if (_colType === "portal_fly") {
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this.exitRobotMode();
             this.exitBallMode();
@@ -3302,8 +4306,8 @@ _updateWaveJump() {
             this.enterShipMode(gameObj);
           }
         } else if (_colType === portalWaveType) {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this.exitRobotMode();
             this.exitBallMode();
@@ -3313,8 +4317,8 @@ _updateWaveJump() {
             this.enterWaveMode(gameObj);
           }
         } else if (_colType === portalUfoType) {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this.exitRobotMode();
             this.exitBallMode();
@@ -3323,8 +4327,8 @@ _updateWaveJump() {
             this.enterUfoMode(gameObj);
           }
         } else if (_colType === "portal_cube") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this.exitSpiderMode();
             this.exitRobotMode();
@@ -3334,8 +4338,8 @@ _updateWaveJump() {
             this.exitUfoMode();
           }
         } else if (_colType === "portal_ball") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this.exitRobotMode();
             this.exitShipMode();
@@ -3345,98 +4349,125 @@ _updateWaveJump() {
             this.enterBallMode(gameObj);
           }
         } else if (_colType === "portal_robot") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
+            const _portalRobotYVelocity = this.p.yVelocity;
             this.exitShipMode();
             this.exitBallMode();
             this.exitWaveMode();
             this.exitUfoMode();
             this.exitSpiderMode();
             this.exitRobotMode();
+            if (Number.isFinite(_portalRobotYVelocity)) this.p.yVelocity = _portalRobotYVelocity;
             this.enterRobotMode(gameObj);
           }
         } else if (_colType === "portal_spider") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
+            const _portalSpiderYVelocity = this.p.yVelocity;
             this.exitShipMode();
             this.exitRobotMode();
             this.exitBallMode();
             this.exitWaveMode();
             this.exitUfoMode();
             this.exitSpiderMode();
+            if (Number.isFinite(_portalSpiderYVelocity)) this.p.yVelocity = _portalSpiderYVelocity;
             this.enterSpiderMode(gameObj);
           }
         } else if (_colType === "portal_gravity_down") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj, 2);
+            if (this.p.isBall) {
+              this.p.ballShouldRotate = true;
+              this.p.ballRotateOpposite = true;
+            }
+            if (this.p.gravityFlipped) {
+              this.playGravityEffect(false);
+            }
             this.flipGravity(false, 0.5);
           }
         } else if (_colType === "portal_gravity_up") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj, 2);
+            if (this.p.isBall) {
+              this.p.ballShouldRotate = true;
+              this.p.ballRotateOpposite = true;
+            }
+            if (!this.p.gravityFlipped) {
+              this.playGravityEffect(true);
+            }
             this.flipGravity(true, 0.5);
           }
         } else if (_colType === "portal_gravity_toggle") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj, 2);
+            if (this.p.isBall) {
+              this.p.ballShouldRotate = true;
+              this.p.ballRotateOpposite = true;
+            }
+            this.playGravityEffect(!this.p.gravityFlipped);
             this.flipGravity(!this.p.gravityFlipped, 0.5);
           }
         } else if (_colType === "portal_mirror_on") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             if (!this._scene?._editorPlaytestActive) {
               this.p.mirrored = true;
             }
           }
         } else if (_colType === "portal_mirror_off") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             if (!this._scene?._editorPlaytestActive) {
               this.p.mirrored = false;
             }
           }
         } else if (_colType === "portal_mini_on") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this.p.isMini = true;
           }
         } else if (_colType === "portal_mini_off") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this.p.isMini = false;
           }
         } else if (_colType === "portal_dual_on") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this._scene._enableDualMode();
           }
         } else if (_colType === "portal_dual_off") {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             this._scene._disableDualMode();
           }
         } else if (_colType === speedType) {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
             this._playPortalShine(gameObj);
             if (typeof gameObj.speedValue === "number") {
               playerSpeed = gameObj.speedValue;
             }
           }
+    }
+		if (makeportalguide) {
+          this._makeportalguide(gameObj);
         } else if (_colType === jumpPadType) {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (!this._isObjectActivated(gameObj)) {
+            this._setObjectActivated(gameObj, true);
+            this._orbpadHitEffect(gameObj);
             const _padId = gameObj.padId;
             if (_padId === 67) {
               const now = Date.now();
@@ -3462,9 +4493,18 @@ _updateWaveJump() {
                 this.p.y = _spFloor + playerSize;
               }
               this.flipGravity(!this.p.gravityFlipped, 1.0);
+              this._syncOtherDualGravityForBlueBoost();
+              this.playGravityEffect(this.p.gravityFlipped);
               this.p.yVelocity = 0;
               this.p.onGround = false;
               this.p.canJump = false;
+              if (this.p.isBall) {
+                const gravityDir = this.p.gravityFlipped ? -1 : 1;
+                this.p.ballNormalRotate = this.p.mirrored ? -gravityDir : gravityDir;
+                this.p.ballShouldRotate = true;
+                this.p.ballRotateOpposite = this.p.gravityFlipped;
+                this.p.ballHitPad = true;
+              }
               this.p.isJumping = false;
               _boostedThisStep = true;
             } else {
@@ -3499,8 +4539,19 @@ _updateWaveJump() {
               this.p.onGround = false;
               this.p.canJump = false;
               this.p.yVelocity = _fm * _padVel;
+              if (this.p.isBall) {
+                const gravityDir = this.p.gravityFlipped ? -1 : 1;
+                this.p.ballNormalRotate = this.p.mirrored ? -gravityDir : gravityDir;
+                this.p.ballShouldRotate = true;
+                this.p.ballRotateOpposite = this.p.gravityFlipped;
+                this.p.ballHitPad = true;
+              }
               if (_padFlip) {
                 this.flipGravity(!this.p.gravityFlipped);
+                if (_padId === 67) {
+                  this._syncOtherDualGravityForBlueBoost();
+                  this.playGravityEffect(this.p.gravityFlipped);
+                }
               }
               if (_padNextTickVel !== null) {
                 this.p.pendingVelocity = _padNextTickVel;
@@ -3508,18 +4559,35 @@ _updateWaveJump() {
               this.runRotateAction();
               _boostedThisStep = true;
             }
+            if (gameObj._padParticleEmitter) {
+              const origX = gameObj._padParticleEmitter.x;
+              const origY = gameObj._padParticleEmitter.y;
+              const hitX = this._scene._playerWorldX;
+              const hitY = b(this.p.y) + (this.p.gravityFlipped ? -24 : 24);
+              if (typeof gameObj._padParticleEmitter.emitParticleAt === "function") {
+                gameObj._padParticleEmitter.emitParticleAt(hitX, hitY, 24);
+              } else {
+                gameObj._padParticleEmitter.explode(24, hitX, hitY);
+                gameObj._padParticleEmitter.start();
+                gameObj._padParticleEmitter.setPosition(origX, origY);
+              }
+            }
           }
         } else if (_colType === jumpRingType) {
           const _orbId = gameObj.orbId;
           const _isDash = (_orbId === 1704 || _orbId === 1751);
           const justPressed = this.p.upKeyDown && !this.p.wasUpKeyDown;
-          const _needsClick = (this.p.isFlying || this.p.isUfo) ? justPressed : (justPressed || (this.p.queuedHold && this.p.upKeyDown));
+          const _needsClick = !_orbInputConsumedThisStep && !this.p._orbActivationConsumedForPress && ((this.p.isFlying || this.p.isUfo) ? justPressed : (justPressed || (this.p.queuedHold && this.p.upKeyDown)));
           this.p.touchingRing = true;
-          if (!gameObj.activated && _needsClick) {
+          if (!this._isObjectActivated(gameObj) && _needsClick) {
+            this._orbpadHitEffect(gameObj, true);
             if (_isDash) {
-              gameObj._dashHoldTicks = (gameObj._dashHoldTicks || 0) + 1;
-              if (gameObj._dashHoldTicks < 2) {
-                gameObj.activated = true;
+              const dashHoldTicks = this._getDashHoldTicks(gameObj) + 1;
+              this._setDashHoldTicks(gameObj, dashHoldTicks);
+              if (dashHoldTicks < 2) {
+                this._setObjectActivated(gameObj, true);
+                _orbInputConsumedThisStep = true;
+                this._consumeOrbActivationInput();
                 const _dashAngleDeg = gameObj.orbRotation || 0;
                 const _dashRad = _dashAngleDeg * Math.PI / 180;
                 const _maxSin = Math.sin(70 * Math.PI / 180);
@@ -3529,6 +4597,7 @@ _updateWaveJump() {
                 const _dashVelY = _dashSin * _dashSpeed * this.flipMod();
                 if (_orbId === 1751) {
                   this.flipGravity(!this.p.gravityFlipped);
+                  this._syncOtherDualGravityForBlueBoost();
                 }
                 this.p.isDashing = true;
                 this.p.dashYVelocity = _dashVelY;
@@ -3536,20 +4605,22 @@ _updateWaveJump() {
                 this.p.onGround = false;
                 this.p.canJump = false;
                 this.p.isJumping = false;
-                this.p.upKeyPressed = false;
-                this.p.queuedHold = false;
+                if (this.p.isBall) {
+                  const gravityDir = this.p.gravityFlipped ? -1 : 1;
+                  this.p.ballNormalRotate = this.p.mirrored ? -gravityDir : gravityDir;
+                  this.p.ballShouldRotate = true;
+                  this.p.ballRotateOpposite = false;
+                  this.p.ballHitPad = true;
+                  this.p.ballRotation2 = 0;
+                }
                 this.runRotateAction();
                 _boostedThisStep = true;
-                try {
-                  for (let _orbSpr of (this._gameLayer._orbSprites || [])) {
-                    if (_orbSpr && _orbSpr._eeWorldX !== undefined && Math.abs(_orbSpr._eeWorldX - gameObj.x) < 10) {
-                      _orbSpr._hitTime = Date.now();
-                    }
-                  }
-                } catch(e) {}
+                this._markActivatedOrbSprites(gameObj);
               }
             } else {
-              gameObj.activated = true;
+              this._setObjectActivated(gameObj, true);
+              _orbInputConsumedThisStep = true;
+              this._consumeOrbActivationInput();
               const _fm = this.flipMod();
               const _cubeJump = 22.360064;
               let _orbVel = 0;
@@ -3557,107 +4628,95 @@ _updateWaveJump() {
               let _flipAfter = false;
               if (_orbId === 1594) {
                 this.flipGravity(!this.p.gravityFlipped);
-                this.p.upKeyPressed = false;
-                this.p.queuedHold = false;
+                this._syncOtherDualGravityForBlueBoost();
                 _boostedThisStep = true;
               } else if (_orbId === 444) {
                 const _spPlayerSize = this.p.isMini ? 18 : 30;
                 const _spFloorY = this._gameLayer.getFloorY();
                 const _spCeilY  = this._gameLayer.getCeilingY() || f;
-                this.p.upKeyPressed = false;
-                this.p.queuedHold = false;
                 if (!this.p.gravityFlipped) {
                   this.p.y = _spCeilY - _spPlayerSize;
                   this.flipGravity(true, 1.0);
+                  this.playGravityEffect(true);
                 } else {
                   this.p.y = _spFloorY + _spPlayerSize;
                   this.flipGravity(false, 1.0);
+                  this.playGravityEffect(false);
                 }
+                this._syncOtherDualGravityForBlueBoost();
                 this.p.yVelocity = 0;
                 this.p.onGround = false;
                 this.p.canJump = false;
                 this.p.isJumping = false;
                 this.runRotateAction();
                 _boostedThisStep = true;
-                try {
-                  for (let _orbSpr of (this._gameLayer._orbSprites || [])) {
-                    if (_orbSpr && _orbSpr._eeWorldX !== undefined && Math.abs(_orbSpr._eeWorldX - gameObj.x) < 10) {
-                      _orbSpr._hitTime = Date.now();
-                    }
-                  }
-                } catch(e) {}
+                this._markActivatedOrbSprites(gameObj);
               } else if (this.p.isWave) {
                 if (_orbId === 84 || _orbId === 1022) {
                   this.flipGravity(!this.p.gravityFlipped);
-                  this.p.upKeyPressed = false;
-                  this.p.queuedHold = false;
+                  this._syncOtherDualGravityForBlueBoost();
+                  this.playGravityEffect(this.p.gravityFlipped);
                   _boostedThisStep = true;
-                  try {
-                    for (let _orbSpr of (this._gameLayer._orbSprites || [])) {
-                      if (_orbSpr && _orbSpr._eeWorldX !== undefined && Math.abs(_orbSpr._eeWorldX - gameObj.x) < 10) {
-                        _orbSpr._hitTime = Date.now();
-                      }
-                    }
-                  } catch(e) {}
+                  this._markActivatedOrbSprites(gameObj);
                 }
               } else {
                 if (this.p.isFlying) {
                   if (_orbId === 36){ _orbVel = 16; }
-                  else if (_orbId === 141) { _orbVel = _cubeJump * 0.37; }
-                  else if (_orbId === 1333) { _orbVel = _cubeJump; }
-                  else if (_orbId === 84) { _orbVel = _cubeJump * 0.4; _flipAfter = true; }
-                  else if (_orbId === 1022) { _orbVel = _cubeJump * -0.7; _flipAfter = true; }
-                  else if (_orbId === 1330) { _orbVel = -28; }
-					} else if (this.p.isSwing) {
-                  const _swingBase = _cubeJump * 0.6;
-                  const _spiderBase = _cubeJump * 0.7;
-                  if (_orbId === 36) { _orbVel = _swingBase; }
-                  else if (_orbId === 141) { _orbVel = _swingBase * 0.72; }
-                  else if (_orbId === 1333) { _orbVel = _swingBase * 1.38; }
-                  else if (_orbId === 84) { _orbVel = _swingBase * 0.4; _flipAfter = true; }
-                  else if (_orbId === 1022) { _orbVel = _spiderBase * -1; _flipAfter = true; }
-                  else if (_orbId === 1330) { _orbVel = -28; }
+                    else if (_orbId === 141) { _orbVel = _cubeJump * 0.37; }
+                    else if (_orbId === 1333) { _orbVel = _cubeJump; }
+                    else if (_orbId === 84) { _orbVel = _cubeJump * 0.4; _flipAfter = true; }
+                    else if (_orbId === 1022) { _orbVel = _cubeJump * -0.7; _flipAfter = true; }
+                    else if (_orbId === 1330) { _orbVel = -28; }
+					      } else if (this.p.isSwing) {
+                    const _swingBase = _cubeJump * 0.6;
+                    const _spiderBase = _cubeJump * 0.7;
+                    if (_orbId === 36) { _orbVel = _swingBase; }
+                    else if (_orbId === 141) { _orbVel = _swingBase * 0.72; }
+                    else if (_orbId === 1333) { _orbVel = _swingBase * 1.38; }
+                    else if (_orbId === 84) { _orbVel = _swingBase * 0.4; _flipAfter = true; }
+                    else if (_orbId === 1022) { _orbVel = _spiderBase * -1; _flipAfter = true; }
+                    else if (_orbId === 1330) { _orbVel = -28; }
                 } else if (this.p.isBall || this.p.isSpider) {
-                  const _ballBase = _cubeJump * 0.7 * (this.p.isMini ? 0.8 : 1);
-                  if (_orbId === 36) { _orbVel = _ballBase; }
-                  else if (_orbId === 141) { _orbVel = _ballBase * 0.77; }
-                  else if (_orbId === 1333) { _orbVel = _ballBase * 1.34; }
-                  else if (_orbId === 84) { _orbVel = _ballBase * 0.4; _flipAfter = true; }
-                  else if (_orbId === 1022) { _orbVel = _ballBase * -1; _flipAfter = true; }
-                  else if (_orbId === 1330) { _orbVel = -30; }
+                    const _ballBase = _cubeJump * 0.7 * (this.p.isMini ? 0.8 : 1);
+                    if (_orbId === 36) { _orbVel = _ballBase; }
+                    else if (_orbId === 141) { _orbVel = _ballBase * 0.77; }
+                    else if (_orbId === 1333) { _orbVel = _ballBase * 1.34; }
+                    else if (_orbId === 84) { _orbVel = _ballBase * 0.9; _flipAfter = true; }
+                    else if (_orbId === 1022) { _orbVel = _ballBase; _flipBefore = true; }
+                    else if (_orbId === 1330) { _orbVel = -30; }
                 } else if (this.p.isUfo) {
-                  const _ufoYellowOrb = this.p.isMini ? 17.888 : 22.36;
-                  const _ufoPinkOrb = this.p.isMini ? 7.674 : 9.592;
-                  const _ufoBlueOrb = (this.p.isMini ? -7.155 : -8.944) * 2;
-                  if (_orbId === 36) { _orbVel = _ufoYellowOrb; }
-                  else if (_orbId === 141) { _orbVel = _ufoPinkOrb; }
-                  else if (_orbId === 1333) { _orbVel = _cubeJump * 1.02; }
-                  else if (_orbId === 84) { _orbVel = _ufoBlueOrb; _flipAfter = true; }
-                  else if (_orbId === 1022) { _orbVel = -_ufoYellowOrb * 2; _flipAfter = true; }
-                  else if (_orbId === 1330) { _orbVel = -22.4; }
+                    const _ufoYellowOrb = this.p.isMini ? 17.888 : 22.36;
+                    const _ufoPinkOrb = this.p.isMini ? 7.674 : 9.592;
+                    const _ufoBlueOrb = (this.p.isMini ? 7.155 : 8.944) * 2;
+                    if (_orbId === 36) { _orbVel = _ufoYellowOrb; }
+                    else if (_orbId === 141) { _orbVel = _ufoPinkOrb; }
+                    else if (_orbId === 1333) { _orbVel = _cubeJump * 1.02; }
+                    else if (_orbId === 84) { _orbVel = _ufoBlueOrb; _flipAfter = true; }
+                    else if (_orbId === 1022) { _orbVel = -_ufoYellowOrb * 2; _flipAfter = true; }
+                    else if (_orbId === 1330) { _orbVel = -22.4; }
                 } else if (this.p.isRobot) {
-                  if (_orbId === 36) { _orbVel = _cubeJump * 0.9; }
-                  else if (_orbId === 141) { _orbVel = _cubeJump * 0.72; }
-                  else if (_orbId === 1333) { _orbVel = _cubeJump * 1.28; }
-                  else if (_orbId === 84) { _orbVel = _cubeJump * 0.4; _flipAfter = true; }
-                  else if (_orbId === 1022) { _orbVel = _cubeJump * -1; _flipAfter = true; }
-                  else if (_orbId === 1330) { _orbVel = -30; }
+                    if (_orbId === 36) { _orbVel = _cubeJump * 0.9; }
+                    else if (_orbId === 141) { _orbVel = _cubeJump * 0.72; }
+                    else if (_orbId === 1333) { _orbVel = _cubeJump * 1.28; }
+                    else if (_orbId === 84) { _orbVel = _cubeJump * 0.4; _flipAfter = true; }
+                    else if (_orbId === 1022) { _orbVel = _cubeJump * 0.9; _flipBefore = true; }
+                    else if (_orbId === 1330) { _orbVel = -30; }
                 } else {
-                  const _cubeOrbJump = _cubeJump * (this.p.isMini ? 0.8 : 1);
-                  if (_orbId === 36) { _orbVel = _cubeOrbJump; }
-                  else if (_orbId === 141) { _orbVel = _cubeOrbJump * 0.72; }
-                  else if (_orbId === 1333) { _orbVel = _cubeOrbJump * 1.38; }
-                  else if (_orbId === 84) { _orbVel = _cubeOrbJump; _flipAfter = true; }
-                  else if (_orbId === 1022) { _orbVel = _cubeOrbJump * 1; _flipBefore = true; }
-                  else if (_orbId === 1330) { _orbVel = -18; }
+                    const _cubeOrbJump = _cubeJump * (this.p.isMini ? 0.8 : 1);
+                    if (_orbId === 36) { _orbVel = _cubeOrbJump; }
+                    else if (_orbId === 141) { _orbVel = _cubeOrbJump * 0.72; }
+                    else if (_orbId === 1333) { _orbVel = _cubeOrbJump * 1.38; }
+                    else if (_orbId === 84) { _orbVel = _cubeOrbJump; _flipAfter = true; }
+                    else if (_orbId === 1022) { _orbVel = _cubeOrbJump * 1; _flipBefore = true; }
+                    else if (_orbId === 1330) { _orbVel = -18; }
                 }
                 this.p.isJumping = true;
                 this.p.onGround = false;
                 this.p.canJump = false;
-                this.p.upKeyPressed = false;
-                this.p.queuedHold = false;
                 if (_flipBefore) {
                   this.flipGravity(!this.p.gravityFlipped);
+                  this._syncOtherDualGravityForBlueBoost();
+                  this.playGravityEffect(this.p.gravityFlipped);
                   this.p.yVelocity = this.flipMod() * _orbVel;
                 } else {
                   this.p.yVelocity = _fm * _orbVel;
@@ -3665,26 +4724,44 @@ _updateWaveJump() {
                 if (_orbId === 1330) {
                   this.p.wasBoosted = false;
                 }
+                if (this.p.isBall) {
+                  const gravityDir = this.p.gravityFlipped ? -1 : 1;
+                  this.p.ballNormalRotate = this.p.mirrored ? -gravityDir : gravityDir;
+                  this.p.ballShouldRotate = true;
+                  this.p.ballRotateOpposite = true;
+                  this.p.ballRotation2 = 0;
+                }
                 this.runRotateAction();
                 _boostedThisStep = true;
                 if (_flipAfter) {
                   this.flipGravity(!this.p.gravityFlipped);
+                  this._syncOtherDualGravityForBlueBoost();
+                  this.playGravityEffect(this.p.gravityFlipped);
                 }
-                try {
-                  for (let _orbSpr of (this._gameLayer._orbSprites || [])) {
-                    if (_orbSpr && _orbSpr._eeWorldX !== undefined && Math.abs(_orbSpr._eeWorldX - gameObj.x) < 10) {
-                      _orbSpr._hitTime = Date.now();
-                    }
-                  }
-                } catch(e) {}
+                this._markActivatedOrbSprites(gameObj);
               }
             }
           } else if (_isDash && !this.p.upKeyDown) {
-            gameObj._dashHoldTicks = 0;
+            this._setDashHoldTicks(gameObj, 0);
           }
         } else if (_colType === coinType) {
-          if (!gameObj.activated) {
-            gameObj.activated = true;
+          if (window.noClip) continue;
+          if (!this._isObjectActivated(gameObj)) {
+            const isEditorSession = !!window.isEditor;
+            if (gameObj.secretCoinId !== undefined && this._scene?._practicedMode?.practiceMode) {
+              continue;
+            }
+            if (!isEditorSession && gameObj.userCoinId !== undefined && this._scene?._practicedMode?.practiceMode) {
+              continue;
+            }
+            if (gameObj.secretCoinId !== undefined && !gameObj._secretCoinCompleted && !this._gameLayer.tryCollectSecretCoin(gameObj)) {
+              continue;
+            }
+            if (gameObj.userCoinId !== undefined && !gameObj._userCoinCompleted && !this._gameLayer.tryCollectUserCoin(gameObj)) {
+              continue;
+            }
+            this._setObjectActivated(gameObj, true);
+            this._orbpadHitEffect(gameObj);
             try {
               const _coinSpr = this._gameLayer._coinSprites.find(s => s && s.active && Math.abs(s._coinWorldX - gameObj.x) < 2 && Math.abs(s._coinWorldY - gameObj.y) < 2);
               if (_coinSpr && _coinSpr.scene) {
@@ -3725,8 +4802,30 @@ _updateWaveJump() {
             const _hMinDist = gameObj.hitbox_radius + (this.p.isWave ? waveHitSize : playerSize);
             if (_hDistSq > _hMinDist * _hMinDist) continue;
           }
+          if (this.breakabletheblock(gameObj)) {
+            continue;
+          }
           this.killPlayer();
           return;
+        } else if (_colType === slopeType) {
+          const slopeResult = this._handleSlopeCollision(
+            gameObj, pieceWidth, playersY, playersLastY, left, right, top, bottom, playerSize, waveHitSize, gamemodeAddition
+          );
+          if (slopeResult.died) {
+            this.killPlayer();
+            return;
+          }
+          if (slopeResult.landed && slopeResult.candidate) {
+            const cand = slopeResult.candidate;
+            const isBetter = !bestSlopeCandidate || (preferHighestSlopeSurface
+              ? cand.y > bestSlopeCandidate.y
+              : cand.y < bestSlopeCandidate.y);
+            if (isBetter) {
+              bestSlopeCandidate = cand;
+              bestSlopeGameObj = gameObj;
+            }
+          }
+          continue;
         } else if (_colType === solidType) {
           let _0x146a97 = playersY - playerSize + gamemodeAddition;
           let _0x869e42 = playersLastY - playerSize + gamemodeAddition;
@@ -3750,14 +4849,31 @@ _updateWaveJump() {
           const _0xLandBot = (this.p.yVelocity <= 0 || this.p.onGround) && (_0x146a97 >= bottom || _0x869e42 >= bottom);
           const _0xLandTop = (this.p.yVelocity >= 0 || this.p.onGround) && (_0x3e7199 <= top || _0x135a9d <= top);
           const isstandingOnAPlatform = this.p.gravityFlipped ? _0xLandTop : _0xLandBot;
-          if (iscolliding && !isstandingOnAPlatform) {
-            if (window.noClip) this.p.diedThisFrame = true;
-            if (window.noClip || gameObj.objid === 143) continue
+          const _slopeLeadIn = this._slopeRiding && (this.p.gravityFlipped
+            ? _0x3e7199 <= top + playerSize
+            : _0x146a97 >= bottom - playerSize);
+          if (iscolliding && !isstandingOnAPlatform && !_slopeLeadIn) {
+            if (window.noClip) {
+
+              continue;
+            }
+            if (this.breakabletheblock(gameObj)) {
+              continue;
+            }
             this.killPlayer();
             return;
           }
+          const _sDist = Math.abs(playersY - playersLastY);
+          const _normalLandBot = _0x146a97 >= bottom && _0x146a97 - bottom <= _sDist + gamemodeAddition;
+          const _coyoteBot = this.p.onGround && !this._slopeRiding && this._slopeExitGrace === 0 && _0x146a97 >= bottom && _0x146a97 - bottom < playerSize + gamemodeAddition;
+          const _skipBot = _0x146a97 < bottom && _0x869e42 >= bottom;
+          const _landBot = _normalLandBot || _coyoteBot || _skipBot;
+          const _normalLandTop = _0x3e7199 <= top && top - _0x3e7199 <= _sDist + gamemodeAddition;
+          const _coyoteTop = this.p.onGround && !this._slopeRiding && this._slopeExitGrace === 0 && _0x3e7199 <= top && top - _0x3e7199 < playerSize + gamemodeAddition;
+          const _skipTop = _0x3e7199 > top && _0x135a9d <= top;
+          const _landTop = _normalLandTop || _coyoteTop || _skipTop;
           if (pieceWidth + playerSize - 5 > left && pieceWidth - playerSize + 5 < right) {
-            if (!this.p.gravityFlipped && (_0x146a97 >= bottom || _0x869e42 >= bottom) && (this.p.yVelocity <= 0 || this.p.onGround)) {
+            if (!this.p.gravityFlipped && _landBot && (this.p.yVelocity <= 0 || this.p.onGround)) {
               this.p.y = bottom + playerSize;
               this.hitGround();
               _0x30410f = true;
@@ -3767,7 +4883,7 @@ _updateWaveJump() {
               }
               continue;
             }
-            if (this.p.gravityFlipped && !this.p.isFlying && (_0x3e7199 <= top || _0x135a9d <= top) && (this.p.yVelocity >= 0 || this.p.onGround)) {
+            if (this.p.gravityFlipped && !this.p.isFlying && _landTop && (this.p.yVelocity >= 0 || this.p.onGround)) {
               this.p.y = top - playerSize;
               this.hitGround();
               _0x30410f = true;
@@ -3779,14 +4895,14 @@ _updateWaveJump() {
               continue;
             }
             if (this.p.isUfo) {
-              if (!this.p.gravityFlipped && (_0x3e7199 <= top || _0x135a9d <= top) && (this.p.yVelocity >= 0 || this.p.onGround)) {
+              if (!this.p.gravityFlipped && _landTop && (this.p.yVelocity >= 0 || this.p.onGround)) {
                 this.p.y = top - playerSize;
                 this.hitGround();
                 this.p.onCeiling = true;
                 this.p.collideTop = top;
                 continue;
               }
-              if (this.p.gravityFlipped && (_0x146a97 >= bottom || _0x869e42 >= bottom) && (this.p.yVelocity <= 0 || this.p.onGround)) {
+              if (this.p.gravityFlipped && _landBot && (this.p.yVelocity <= 0 || this.p.onGround)) {
                 this.p.y = bottom + playerSize;
                 this.hitGround();
                 _0x30410f = true;
@@ -3796,7 +4912,7 @@ _updateWaveJump() {
               }
               continue;
             }
-            if ((_0x3e7199 <= top || _0x135a9d <= top) && (this.p.yVelocity >= 0 || this.p.onGround) && this.p.isFlying) {
+            if (_landTop && (this.p.yVelocity >= 0 || this.p.onGround) && this.p.isFlying) {
               this.p.y = top - playerSize;
               this.hitGround();
               this.p.onCeiling = true;
@@ -3805,14 +4921,15 @@ _updateWaveJump() {
             }
             if (!this.p.gravityFlipped && (_0x3e7199 <= top || _0x135a9d <= top) && this.p.yVelocity >= 0) {
               if (iscolliding) {
-                if (window.noClip) this.p.diedThisFrame = true;
-                if (window.noClip || gameObj.objid === 143) continue;
+                if (this.breakabletheblock(gameObj)) {
+                  continue;
+                }
                 this.killPlayer();
                 return;
               }
               continue;
             }
-            if (this.p.gravityFlipped && (_0x146a97 >= bottom || _0x869e42 >= bottom) && (this.p.yVelocity <= 0 || this.p.onGround) && this.p.isFlying) {
+            if (this.p.gravityFlipped && _landBot && (this.p.yVelocity <= 0 || this.p.onGround) && this.p.isFlying) {
               this.p.y = bottom + playerSize;
               this.hitGround();
               _0x30410f = true;
@@ -3822,6 +4939,45 @@ _updateWaveJump() {
             }
           }
         }
+      }
+    }
+    if (bestSlopeCandidate && _boostedThisStep && window.slopeBoostSkipSnap !== false) {
+      this._skipSlopeExit = true;
+      bestSlopeCandidate = null;
+    }
+    if (bestSlopeCandidate) {
+      const _wasJumpingSlope = this.p.isJumping;
+      this.p.y = bestSlopeCandidate.y;
+      this.hitGround(true);
+      this.p.onCeiling = !!bestSlopeCandidate.onCeiling;
+      if (bestSlopeCandidate.collideBottom !== null) this.p.collideBottom = bestSlopeCandidate.collideBottom;
+      if (bestSlopeCandidate.collideTop !== null) this.p.collideTop = bestSlopeCandidate.collideTop;
+      this._onSlopeAngle = bestSlopeCandidate.slopeAngle;
+      if (this._prevSlopeObj !== bestSlopeGameObj) {
+        this._slopeEntryX = pieceWidth;
+      }
+      this._activeSlopeObj = bestSlopeGameObj;
+      this._activeSlopeAngle = bestSlopeCandidate.slopeAngle;
+      _0x30410f = true;
+      if (bestSlopeCandidate.blocked) {
+        _slopeBlockedThisStep = true;
+      } else if (!_wasJumpingSlope) {
+        _snappedSlopeThisFrame = true;
+        _slopeTangentThisFrame = bestSlopeCandidate.tangent;
+        if (bestSlopeCandidate.ridePush !== undefined) {
+          this._slopeRidePush = bestSlopeCandidate.ridePush;
+        }
+      }
+      if (!this.p.isFlying && !this.p.isWave) {
+        this._checkSnapJump(bestSlopeGameObj);
+      }
+    }
+    if (_slopeKillPending && !bestSlopeCandidate && !_0x30410f) {
+      if (window.noClip) {
+        this.p.diedThisFrame = true;
+      } else {
+        this.killPlayer();
+        return;
       }
     }
     if (this.p.collideTop !== 0 && this.p.collideBottom !== 0) {
@@ -3888,7 +5044,7 @@ _updateWaveJump() {
       }
     }
     let _0x496456 = this._gameLayer.getCeilingY();
-    if (_0x496456 !== null && this.p.y >= _0x496456 - _effectiveSize && !iscube) {
+    if (!_teleportedThisStep && _0x496456 !== null && this.p.y >= _0x496456 - _effectiveSize && !iscube) {
       this.p.y = _0x496456 - _effectiveSize;
       this.hitGround();
       this.p.onCeiling = true;
@@ -3897,6 +5053,25 @@ _updateWaveJump() {
       this.killPlayer();
       return;
     }
+    if (this._ignoreTeleportUntilClear && !_touchingTeleportDuringRespawnIgnore) {
+      this._ignoreTeleportUntilClear = false;
+    }
+    if (_snappedSlopeThisFrame) {
+      this._slopeContactFrames = this._slopeRiding ? (this._slopeContactFrames || 0) + 1 : 0;
+      this._slopeRiding = true;
+      this._slopeExitVel = _slopeTangentThisFrame;
+      this._slopeExitGrace = 20;
+    } else if (this._slopeRiding) {
+      this._slopeRiding = false;
+      if (!_slopeBlockedThisStep) {
+        this._applySlopeExitVelocity();
+      }
+      this._slopeExitVel = null;
+    }
+    this._skipSlopeExit = false;
+    if (this._slopeExitGrace > 0 && !this._slopeRiding) {
+      this._slopeExitGrace--;
+    }
     if (this.p.isFlying || this.p.isWave || this.p.isUfo || this.p.isSpider) {
       const _0x354b7c = this.p.y <= _0x3020c8 + _effectiveSize;
       const _0xdc296 = _0x496456 !== null && this.p.y >= _0x496456 - _effectiveSize;
@@ -3904,6 +5079,10 @@ _updateWaveJump() {
         this.p.onGround = false;
       }
     }
+    this._prevSlopeObj = this._activeSlopeObj;
+    this._prevSlopeAngle = this._activeSlopeAngle;
+    this._lastCollisionWorldX = pieceWidth;
+    this._lastCollisionWorldY = this.p.y;
     this.p.wasUpKeyDown = this.p.upKeyDown;
     if (this.p.diedThisFrame == true && window.noClipAccuracy){
       this.noclipStats.deathFrames++;
@@ -3950,11 +5129,38 @@ _updateWaveJump() {
         hitboxColor = 16744192;
       } else if (nearObject.type === jumpRingType) {
         hitboxColor = 16711935;
+      } else if (nearObject.type === slopeType) {
+        hitboxColor = 65535;
       }
       const xPos = isFlipped ? screenWidth - objXCenter : objXCenter;
       graphics.lineStyle(2, hitboxColor, 0.7);
       if (nearObject.hitbox_radius !== undefined && nearObject.hitbox_radius !== null) {
         graphics.strokeCircle(xPos, objYCenter, nearObject.hitbox_radius);
+      } else if (nearObject.type === slopeType && !nearObject.slopeIsFilled) {
+        const halfW = nearObject.w / 2;
+        const halfH = nearObject.h / 2;
+        const leftWorld = nearObject.x - halfW;
+        const rightWorld = nearObject.x + halfW;
+        const bboxBottom = nearObject.y - halfH;
+        const bboxTop = nearObject.y + halfH;
+        const leftSurfY = nearObject.getSlopeSurfaceY(leftWorld);
+        const rightSurfY = nearObject.getSlopeSurfaceY(rightWorld);
+        if (leftSurfY !== null && rightSurfY !== null) {
+          const solidBelow = nearObject.isSolidBelowSurface(this.p.gravityFlipped);
+          const leftIsBottom = Math.abs(leftSurfY - bboxBottom) < Math.abs(rightSurfY - bboxBottom);
+          const thirdWorldX = solidBelow ? (leftIsBottom ? rightWorld : leftWorld) : (leftIsBottom ? leftWorld : rightWorld);
+          const thirdWorldY = solidBelow ? bboxBottom : bboxTop;
+          const toScreenX = (wx) => isFlipped ? screenWidth - (wx - camX) : wx - camX;
+          const p1x = toScreenX(leftWorld), p1y = b(leftSurfY) + camY;
+          const p2x = toScreenX(rightWorld), p2y = b(rightSurfY) + camY;
+          const p3x = toScreenX(thirdWorldX), p3y = b(thirdWorldY) + camY;
+          graphics.beginPath();
+          graphics.moveTo(p1x, p1y);
+          graphics.lineTo(p2x, p2y);
+          graphics.lineTo(p3x, p3y);
+          graphics.closePath();
+          graphics.strokePath();
+        }
       } else {
         let rot = Phaser.Math.DegToRad(nearObject.rotationDegrees);
         let cos = Math.cos(rot);
@@ -4093,6 +5299,7 @@ _updateWaveJump() {
       this._ballSpriteLayer, this._ballGlowLayer, this._ballOverlayLayer,
       this._waveSpriteLayer, this._waveOverlayLayer, this._waveExtraLayer, this._waveGlowLayer,
       this._shipSpriteLayer, this._shipGlowLayer, this._shipOverlayLayer, this._shipExtraLayer,
+      ...(this._birdLayers || []),
       ...(this._spiderLayers || []),
       ...(this._robotLayers || [])
     ].filter(_0x3e9c62 => _0x3e9c62 && _0x3e9c62.sprite && _0x3e9c62.sprite.visible).map(_0x5cedeb => _0x5cedeb.sprite);
@@ -4122,13 +5329,17 @@ _updateWaveJump() {
     const _0x12bfe9 = _0x3a2c8e || _0x37f14a;
     const _0x3793a4 = [this._shipSpriteLayer, this._shipGlowLayer, this._shipOverlayLayer, this._shipExtraLayer];
     const _0xbd676f = [this._playerSpriteLayer, this._playerGlowLayer, this._playerOverlayLayer, this._playerExtraLayer];
-    const _0x476284 = (_0x12bfe9 && Number.isFinite(this._lastScreenX)) ? this._lastScreenX : (_0x4a45d7 - _0x3729ef._cameraX);
+    const _toEndScreenX = worldX => {
+      const screenX = worldX - _0x3729ef._cameraX;
+      return this.p.mirrored ? screenWidth - screenX : screenX;
+    };
+    const _0x476284 = (_0x12bfe9 && Number.isFinite(this._lastScreenX)) ? this._lastScreenX : _toEndScreenX(_0x4a45d7);
     const _0x1ed1ce = (_0x12bfe9 && Number.isFinite(this._lastScreenY)) ? this._lastScreenY : (b(_0x501b73) + _0x3729ef._cameraY);
     const _0x4d5f0d = _0x476284;
     const _0x3e4581 = _0x1ed1ce;
-    const _0x6f5a9d = _0x1f2e19 - _0x3729ef._cameraX;
+    const _0x6f5a9d = _toEndScreenX(_0x1f2e19);
     const _0x31cb6d = b(_0x8bc9f4) + _0x3729ef._cameraY;
-    const _0x46e2df = _0x457676 - _0x3729ef._cameraX;
+    const _0x46e2df = _toEndScreenX(_0x457676);
     const _0x23fbf2 = b(_0x3ade39) + _0x3729ef._cameraY;
     const _0x3fc5a5 = _0x11b580.map(_0x5c0e81 => {
       let _0x5cbb0a = 0;
@@ -4165,7 +5376,7 @@ _updateWaveJump() {
         const spriteWidth = _0x51c4a8.val;
         const _0x2478d6 = (1 - spriteWidth) ** 3 * _0x1295ea + (1 - spriteWidth) ** 2 * 3 * spriteWidth * _0x1295ea + (1 - spriteWidth) * 3 * spriteWidth ** 2 * _0x1f2e19 + spriteWidth ** 3 * _0x457676;
         const _0x148e69 = (1 - spriteWidth) ** 3 * _0x47ae60 + (1 - spriteWidth) ** 2 * 3 * spriteWidth * _0x47ae60 + (1 - spriteWidth) * 3 * spriteWidth ** 2 * _0x8bc9f4 + spriteWidth ** 3 * _0x3ade39;
-        let _0x3d0365 = _0x2478d6 - _0x3729ef._cameraX;
+        let _0x3d0365 = _toEndScreenX(_0x2478d6);
         let _0x3790a9 = b(_0x148e69) + _0x3729ef._cameraY;
         if (_0x12bfe9) {
           _0x3d0365 = (1 - spriteWidth) ** 3 * _0x4d5f0d + (1 - spriteWidth) ** 2 * 3 * spriteWidth * _0x4d5f0d + (1 - spriteWidth) * 3 * spriteWidth ** 2 * _0x6f5a9d + spriteWidth ** 3 * _0x46e2df;
@@ -4216,6 +5427,12 @@ _updateWaveJump() {
     this._endAnimating = false;
     this._lastLandObject = null;
     this._lastXOffset = 0;
+    this._prevSlopeObj = null;
+    this._prevSlopeAngle = null;
+    this._activeSlopeObj = null;
+    this._activeSlopeAngle = null;
+    this._onSlopeAngle = null;
+    this._slopeEntryX = null;
     this.stopRotation();
     this.rotateActionTime = 0;
     this._rotation = 0;
@@ -4223,6 +5440,11 @@ _updateWaveJump() {
     this.p._robotHoldTimer = 0;
     this._lastCameraX = 0;
     this._lastCameraY = 0;
+    const _resetWorldX = Number(this._scene?._playerWorldX);
+    const _resetWorldY = Number(this.p?.y);
+    this._lastCollisionWorldX = Number.isFinite(_resetWorldX) ? _resetWorldX : null;
+    this._lastCollisionWorldY = Number.isFinite(_resetWorldY) ? _resetWorldY : null;
+    this._ignoreTeleportUntilClear = true;
     this.setCubeVisible(true);
     this.setShipVisible(false);
     this.setBallVisible(false);
@@ -4269,5 +5491,6 @@ _updateWaveJump() {
     this._waveTrail.stop();
     this._waveTrail.reset();
     this._hitboxTrail = [];
+    if (this._hitboxGraphics?.clear) this._hitboxGraphics.clear();
   }
 }

@@ -1,3 +1,62 @@
+window.SongDB = {
+  db: null,
+  init: function() {
+    return new Promise((resolve, reject) => {
+      if (this.db) return resolve();
+      const req = indexedDB.open("GDSongDB", 1);
+      req.onupgradeneeded = e => {
+        e.target.result.createObjectStore("songs");
+      };
+      req.onsuccess = e => {
+        this.db = e.target.result;
+        resolve();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
+  save: async function(id, arrayBuffer) {
+    await this.init();
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction("songs", "readwrite");
+      const store = tx.objectStore("songs");
+      store.put(arrayBuffer, String(id));
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+  load: async function(id) {
+    await this.init();
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction("songs", "readonly");
+      const store = tx.objectStore("songs");
+      const req = store.get(String(id));
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  },
+  delete: async function(id) {
+    await this.init();
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction("songs", "readwrite");
+      const store = tx.objectStore("songs");
+      const req = store.delete(String(id));
+      req.onsuccess = resolve;
+      req.onerror = () => reject(req.error);
+    });
+  },
+  isDownloaded: async function(id) {
+    await this.init();
+    return new Promise((resolve) => {
+      const tx = this.db.transaction("songs", "readonly");
+      const store = tx.objectStore("songs");
+      const req = store.count(String(id));
+      req.onsuccess = () => resolve(req.result > 0);
+      req.onerror = () => resolve(false);
+    });
+  }
+};
+window.SongDB.init().catch(console.warn);
+
 class AudioManager {
   constructor(scene) {
     this._scene = scene;
@@ -28,6 +87,9 @@ class AudioManager {
     const rawOffset = window.settingsMap?.["kA13"] ?? 0;
     const parsedOffset = Number(rawOffset);
     return Number.isFinite(parsedOffset) ? parsedOffset : 0;
+  }
+  _shouldUsePracticeSong() {
+    return !!(this._scene?._practicedMode?.practiceMode && !window.practiceMusicSync);
   }
   _getOfficialSongAudioPath(songKey = window.currentlevel?.[0]) {
     if (!songKey || !Array.isArray(window.allLevels)) return null;
@@ -107,14 +169,14 @@ class AudioManager {
       return false;
     }
   }
-  _loadMissingOnlineSong(songKey, startPosOffset = 0, fadeDuration = null) {
+  async _loadMissingOnlineSong(songKey, startPosOffset = 0, fadeDuration = null) {
     const match = String(songKey || "").match(/^ng_song_(\d+)$/);
     const songId = match ? match[1] : null;
-    const proxyBase = (window._gdProxyUrl || "").replace(/\/$/, "");
     const soundMgr = this._scene?.game?.sound;
     const ctx = soundMgr?.context;
+    const songInfoUrl = (typeof window.getGdApiUrl === "function" ? window.getGdApiUrl("/getGJSongInfo.php") : null);
 
-    if (!songId || !proxyBase || !ctx) {
+    if (!songId || !ctx || !songInfoUrl) {
       return false;
     }
 
@@ -132,7 +194,7 @@ class AudioManager {
       try {
         if (ctx.state === "suspended") await ctx.resume();
 
-        const ngRes = await fetch(`${proxyBase}/getGJSongInfo.php`, {
+        const ngRes = await window.fetchGdApi("/getGJSongInfo.php", {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: `songID=${encodeURIComponent(songId)}&secret=Wmfd2893gb7`
@@ -145,17 +207,13 @@ class AudioManager {
         const ngMap = {};
         for (let i = 0; i + 1 < ngParts.length; i += 2) ngMap[ngParts[i]] = ngParts[i + 1];
 
-        const songUrl = decodeURIComponent((ngMap["10"] || "").trim());
-        if (!songUrl) throw new Error("Song URL unavailable");
-
         const songTitle = (ngMap["2"] || `Song #${songId}`).replace(/:$/, "").trim();
         const songArtist = (ngMap["4"] || "Unknown").replace(/:$/, "").trim();
-        const proxiedUrl = `${proxyBase}/audio-proxy?url=${encodeURIComponent(songUrl)}`;
-        const audioRes = await fetch(proxiedUrl);
-        if (!audioRes.ok) throw new Error(`Audio proxy failed: ${audioRes.status}`);
-
-        const arrayBuf = await audioRes.arrayBuffer();
-        const decoded = await ctx.decodeAudioData(arrayBuf);
+        
+        const arrayBuf = await window.SongDB.load(songId);
+        if (!arrayBuf) throw new Error("Song not downloaded manually");
+        
+        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
 
         if (this._pendingOnlineSongLoadKey !== songKey) return;
 
@@ -202,7 +260,7 @@ class AudioManager {
       this._music.stop();
       this._music.destroy();
     }
-    if (this._scene._practicedMode && this._scene._practicedMode.practiceMode) {
+    if (this._shouldUsePracticeSong()) {
       const practiceSongKey = "StayInsideMe";
       if (this._scene.cache.audio.exists(practiceSongKey)) {
         this._music = this._scene.sound.add(practiceSongKey, {
@@ -239,7 +297,7 @@ class AudioManager {
       return;
     }
     this._music = this._scene.sound.add(_songKey, {
-      loop: true,
+      loop: false,
       volume: this._effectiveVolume()
     });
     this._music.play();
@@ -372,7 +430,7 @@ class AudioManager {
       this._music.stop();
       this._music.destroy();
     }
-    if (this._scene._practicedMode && this._scene._practicedMode.practiceMode) {
+    if (this._shouldUsePracticeSong()) {
       const practiceSongKey = "StayInsideMe";
       if (this._scene.cache.audio.exists(practiceSongKey)) {
         this._music = this._scene.sound.add(practiceSongKey, {
@@ -443,10 +501,15 @@ class AudioManager {
   playEffect(soundEffect, volumeObj = {}) {
     if (this._scene.sound.context && this._scene.cache.audio.exists(soundEffect)) {
       const soundObject = this._scene.sound.add(soundEffect);
-      soundObject.play();
-      if (volumeObj.volume) {
-        soundObject.setVolume(volumeObj.volume);
-      }
+      const rawBaseVolume = volumeObj && Object.prototype.hasOwnProperty.call(volumeObj, "volume")
+        ? Number(volumeObj.volume)
+        : 1;
+      const rawSfxVolume = Number(this._scene?._sfxVolume ?? localStorage.getItem("userSfxVol") ?? 1);
+      const baseVolume = Number.isFinite(rawBaseVolume) ? rawBaseVolume : 1;
+      const sfxVolume = Number.isFinite(rawSfxVolume) ? rawSfxVolume : 1;
+      soundObject.play({
+        volume: Math.max(0, baseVolume * sfxVolume)
+      });
     }
   }
   _setupAnalyser() {
@@ -460,12 +523,15 @@ class AudioManager {
     }
   }
   _ensureCorrectMusicMode() {
+    if (this._scene?._practiceMusicSyncChangePendingUntilRestart) return;
     if (this._pendingMusicLoadKey || this._pendingOnlineSongLoadKey) return;
     if (!this._music) return;
-    const isPracticeMode = this._scene._practicedMode && this._scene._practicedMode.practiceMode;
-    const expectedSongKey = isPracticeMode ? "StayInsideMe" : window.currentlevel?.[0];
-    if (this._music.key !== expectedSongKey && window._onlineSongKey !== expectedSongKey) {
-      const offset = this._scene._getStartPosMusicOffset();
+    const expectedSongKey = this._shouldUsePracticeSong() ? "StayInsideMe" : window.currentlevel?.[0];
+    const currentSongKey = this._music?.key || (this._onlineSource ? window._onlineSongKey : null);
+    if (currentSongKey !== expectedSongKey) {
+      const offset = typeof this._scene._getCurrentMusicSyncOffset === "function"
+        ? this._scene._getCurrentMusicSyncOffset()
+        : this._scene._getStartPosMusicOffset();
       this.startMusic(offset);
     }
   }
